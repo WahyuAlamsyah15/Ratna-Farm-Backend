@@ -1,20 +1,34 @@
-try {
-  process.loadEnvFile();
-} catch {
-  // .env opsional saat berjalan di Docker
-}
+import { loadServerConfig } from './config.js';
+import db from './db.js';
+import { createApp } from './app.js';
+import { releaseExpiredOrders } from './domain/stock.js';
+import { purgeInactiveCustomers } from './routes/customerAuth.js';
 
-const { default: db } = await import('./db.js');
-const { createApp } = await import('./app.js');
+const config = loadServerConfig();
+const app = createApp(db, config);
 
-const port = Number(process.env.PORT || 8000);
-const app = createApp(db);
-
-const server = app.listen(port, '0.0.0.0', () => {
-  console.log(`ratna-farm-be listening on :${port}`);
+const server = app.listen(config.port, config.host, () => {
+  console.log(`ratna-farm-be listening on ${config.host}:${config.port}`);
 });
 
+const sweepTimer = setInterval(() => {
+  releaseExpiredOrders(db).catch((err) =>
+    console.error('Expiry sweep failed:', err)
+  );
+}, 60_000);
+sweepTimer.unref();
+
+const runCustomerPurge = () =>
+  purgeInactiveCustomers(db).catch((err) =>
+    console.error('Inactive customer purge failed:', err)
+  );
+runCustomerPurge();
+const purgeTimer = setInterval(runCustomerPurge, 24 * 60 * 60 * 1000);
+purgeTimer.unref();
+
 async function shutdown() {
+  clearInterval(sweepTimer);
+  clearInterval(purgeTimer);
   server.close(async () => {
     await db.close();
     process.exit(0);

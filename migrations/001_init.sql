@@ -1,5 +1,5 @@
--- Migrasi PostgreSQL lengkap dari BE/ratna-farm/database/migrations/
--- Mencakup 14 tabel domain + personal_access_tokens (Sanctum-compatible)
+-- Migrasi PostgreSQL lengkap sesuai class_diagram_ratna_farm_final.drawio
+-- Mencakup 15 tabel domain + personal_access_tokens (Sanctum-compatible)
 
 CREATE TABLE IF NOT EXISTS personal_access_tokens (
     id BIGSERIAL PRIMARY KEY,
@@ -41,27 +41,52 @@ CREATE TABLE IF NOT EXISTS admin (
 
 CREATE TABLE IF NOT EXISTS produk (
     id_produk SERIAL PRIMARY KEY,
+    slug VARCHAR(120) NOT NULL UNIQUE,
     nama VARCHAR(100) NOT NULL,
     kategori VARCHAR(50) NOT NULL,
     varian VARCHAR(20) NOT NULL CHECK (varian IN ('SEGAR', 'MARINASI')),
     harga_per_kg NUMERIC(12, 2) NOT NULL,
-    stok_kg NUMERIC(10, 2),
     foto_url VARCHAR(255) NOT NULL,
     deskripsi TEXT NOT NULL,
     status VARCHAR(20) NOT NULL CHECK (status IN ('AKTIF', 'HABIS')),
+    label VARCHAR(50),
+    stok_kg NUMERIC(10, 2),
     lama_po_hari INTEGER NOT NULL,
     id_produk_sumber INTEGER REFERENCES produk(id_produk),
     dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     diperbarui_pada TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS paket_harga (
+    id_paket SERIAL PRIMARY KEY,
+    id_produk INTEGER NOT NULL REFERENCES produk(id_produk) ON DELETE CASCADE,
+    jenis VARCHAR(20) NOT NULL CHECK (jenis IN ('ECERAN', 'GROSIR')),
+    berat_kg NUMERIC(8, 2) NOT NULL,
+    harga_paket NUMERIC(12, 2) NOT NULL,
+    dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    diperbarui_pada TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS keranjang (
     id_keranjang SERIAL PRIMARY KEY,
-    session_id VARCHAR(100) NOT NULL,
+    session_id VARCHAR(100) NOT NULL UNIQUE,
     id_pelanggan INTEGER REFERENCES pelanggan(id_pelanggan),
     dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     diperbarui_pada TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS item_keranjang (
+    id_item SERIAL PRIMARY KEY,
+    id_keranjang INTEGER NOT NULL REFERENCES keranjang(id_keranjang) ON DELETE CASCADE,
+    id_produk INTEGER NOT NULL REFERENCES produk(id_produk),
+    id_paket INTEGER REFERENCES paket_harga(id_paket),
+    jumlah_kg NUMERIC(8, 2) NOT NULL,
+    dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    diperbarui_pada TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_item_keranjang_unique
+    ON item_keranjang (id_keranjang, id_produk, COALESCE(id_paket, 0));
 
 CREATE TABLE IF NOT EXISTS pesanan (
     id_pesanan VARCHAR(20) PRIMARY KEY,
@@ -69,9 +94,11 @@ CREATE TABLE IF NOT EXISTS pesanan (
     tanggal TIMESTAMPTZ NOT NULL,
     nama_penerima VARCHAR(100) NOT NULL,
     no_kontak VARCHAR(20) NOT NULL,
+    catatan VARCHAR(255),
     metode_terima VARCHAR(20) NOT NULL CHECK (metode_terima IN ('DIANTAR', 'AMBIL_SENDIRI')),
-    total NUMERIC(12, 2) NOT NULL,
+    jarak_km NUMERIC(8, 2),
     biaya_ongkir NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    total NUMERIC(12, 2) NOT NULL,
     status_pesanan VARCHAR(30) NOT NULL CHECK (
         status_pesanan IN ('BARU', 'DIPROSES', 'DIKIRIM_SIAP_DIAMBIL', 'SELESAI', 'DIBATALKAN')
     ),
@@ -81,20 +108,11 @@ CREATE TABLE IF NOT EXISTS pesanan (
     diperbarui_pada TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS item_keranjang (
-    id_item SERIAL PRIMARY KEY,
-    id_keranjang INTEGER NOT NULL REFERENCES keranjang(id_keranjang),
-    id_produk INTEGER NOT NULL REFERENCES produk(id_produk),
-    jumlah_kg NUMERIC(8, 2) NOT NULL,
-    dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    diperbarui_pada TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (id_keranjang, id_produk)
-);
-
 CREATE TABLE IF NOT EXISTS detail_pesanan (
     id_detail SERIAL PRIMARY KEY,
-    id_pesanan VARCHAR(20) NOT NULL REFERENCES pesanan(id_pesanan),
+    id_pesanan VARCHAR(20) NOT NULL REFERENCES pesanan(id_pesanan) ON DELETE CASCADE,
     id_produk INTEGER NOT NULL REFERENCES produk(id_produk),
+    id_paket INTEGER REFERENCES paket_harga(id_paket),
     jumlah_kg NUMERIC(8, 2) NOT NULL,
     harga_satuan NUMERIC(12, 2) NOT NULL,
     subtotal NUMERIC(12, 2) NOT NULL,
@@ -102,7 +120,6 @@ CREATE TABLE IF NOT EXISTS detail_pesanan (
     diperbarui_pada TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Mengikuti kondisi akhir setelah migrasi 2026_12_05_110227_align_pembayaran_with_qris_midtrans
 CREATE TABLE IF NOT EXISTS pembayaran (
     id_pembayaran SERIAL PRIMARY KEY,
     id_pesanan VARCHAR(20) NOT NULL REFERENCES pesanan(id_pesanan),
@@ -111,6 +128,8 @@ CREATE TABLE IF NOT EXISTS pembayaran (
     status_bayar VARCHAR(30) NOT NULL CHECK (
         status_bayar IN ('BELUM_DIBAYAR', 'TERBAYAR', 'GAGAL', 'DIKEMBALIKAN')
     ),
+    qris_url TEXT,
+    kedaluwarsa_pada TIMESTAMPTZ,
     waktu_bayar TIMESTAMPTZ,
     bukti_ref VARCHAR(255),
     dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -119,20 +138,19 @@ CREATE TABLE IF NOT EXISTS pembayaran (
 
 CREATE TABLE IF NOT EXISTS alamat_pengiriman (
     id_alamat SERIAL PRIMARY KEY,
-    id_pesanan VARCHAR(20) NOT NULL UNIQUE REFERENCES pesanan(id_pesanan),
+    id_pesanan VARCHAR(20) NOT NULL UNIQUE REFERENCES pesanan(id_pesanan) ON DELETE CASCADE,
     alamat_lengkap TEXT NOT NULL,
     kota_kabupaten VARCHAR(100) NOT NULL,
     kode_pos VARCHAR(10) NOT NULL,
     latitude DOUBLE PRECISION NOT NULL,
     longitude DOUBLE PRECISION NOT NULL,
-    catatan VARCHAR(255) NOT NULL,
     dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     diperbarui_pada TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS riwayat_status_pesanan (
     id_riwayat SERIAL PRIMARY KEY,
-    id_pesanan VARCHAR(20) NOT NULL REFERENCES pesanan(id_pesanan),
+    id_pesanan VARCHAR(20) NOT NULL REFERENCES pesanan(id_pesanan) ON DELETE CASCADE,
     status_lama VARCHAR(30) CHECK (
         status_lama IN ('BARU', 'DIPROSES', 'DIKIRIM_SIAP_DIAMBIL', 'SELESAI', 'DIBATALKAN')
     ),
@@ -141,7 +159,7 @@ CREATE TABLE IF NOT EXISTS riwayat_status_pesanan (
     ),
     id_admin_pengubah INTEGER REFERENCES admin(id_admin),
     waktu_ubah TIMESTAMPTZ NOT NULL,
-    catatan VARCHAR(255) NOT NULL
+    catatan VARCHAR(255)
 );
 
 CREATE TABLE IF NOT EXISTS basis_pengetahuan (
@@ -156,6 +174,7 @@ CREATE TABLE IF NOT EXISTS basis_pengetahuan (
 
 CREATE TABLE IF NOT EXISTS percakapan (
     id_percakapan SERIAL PRIMARY KEY,
+    id_pelanggan INTEGER REFERENCES pelanggan(id_pelanggan),
     kanal VARCHAR(20) NOT NULL CHECK (kanal IN ('WEBSITE', 'WHATSAPP')),
     id_pengirim VARCHAR(100) NOT NULL,
     nama_calon_mitra VARCHAR(100) NOT NULL,
@@ -168,7 +187,7 @@ CREATE TABLE IF NOT EXISTS percakapan (
 
 CREATE TABLE IF NOT EXISTS pesan_chat (
     id_pesan SERIAL PRIMARY KEY,
-    id_percakapan INTEGER NOT NULL REFERENCES percakapan(id_percakapan),
+    id_percakapan INTEGER NOT NULL REFERENCES percakapan(id_percakapan) ON DELETE CASCADE,
     isi TEXT NOT NULL,
     pengirim VARCHAR(20) NOT NULL CHECK (pengirim IN ('CALON_MITRA', 'CHATBOT')),
     terjawab BOOLEAN NOT NULL,

@@ -1,10 +1,7 @@
 import { Pool } from 'pg';
+import { loadDbConfig } from './config.js';
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  max: Number(process.env.DB_POOL_MAX || 5),
-  idleTimeoutMillis: 30_000,
-});
+const pool = new Pool(loadDbConfig());
 
 export function query(text, params) {
   return pool.query(text, params);

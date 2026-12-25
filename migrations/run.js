@@ -1,14 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-
-try {
-  process.loadEnvFile();
-} catch {
-  // .env opsional (di Docker env datang dari container)
-}
-
-const { default: db } = await import('../src/db.js');
+import db from '../src/db.js';
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 

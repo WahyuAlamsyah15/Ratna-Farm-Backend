@@ -1,18 +1,39 @@
 import express from 'express';
-import multer from 'multer';
-import { createAuthAdmin } from './middleware/auth.js';
+import {
+  createAuthAdmin,
+  createAuthCustomer,
+  createOptionalCustomer,
+} from './middleware/auth.js';
 import { createAuthRouter } from './routes/auth.js';
+import { createCustomerAuthRouter } from './routes/customerAuth.js';
 import { createProductsRouter } from './routes/products.js';
 import { createCartRouter } from './routes/cart.js';
 import { createCheckoutRouter } from './routes/checkout.js';
 import { createPaymentsRouter } from './routes/payments.js';
+import { createAdminOrdersRouter } from './routes/adminOrders.js';
+import { createChatbotRouter } from './routes/chatbot.js';
 import { HttpError } from './validate.js';
 
 export function createApp(db, options = {}) {
+  for (const key of [
+    'corsOrigin',
+    'timezone',
+    'tokenTtlHours',
+    'paymentExpireMinutes',
+    'shipping',
+  ]) {
+    if (!options[key]) {
+      throw new Error(`Missing required option: ${key}`);
+    }
+  }
+
   const app = express();
   app.disable('x-powered-by');
+  if (options.trustProxy) {
+    app.set('trust proxy', options.trustProxy);
+  }
 
-  const corsOrigin = process.env.CORS_ORIGIN || '*';
+  const corsOrigin = options.corsOrigin;
   app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', corsOrigin);
     res.setHeader(
@@ -30,12 +51,18 @@ export function createApp(db, options = {}) {
   app.get('/up', (_req, res) => res.json({ ok: true }));
 
   const authAdmin = createAuthAdmin(db);
+  const authCustomer = createAuthCustomer(db);
+  const optionalCustomer = createOptionalCustomer(db);
+
   const api = express.Router();
-  api.use(createAuthRouter(db, authAdmin));
+  api.use(createAuthRouter(db, authAdmin, options));
+  api.use(createCustomerAuthRouter(db, authCustomer, options));
   api.use(createProductsRouter(db, authAdmin));
-  api.use(createCartRouter(db));
-  api.use(createCheckoutRouter(db));
-  api.use(createPaymentsRouter(db, options.storageDir));
+  api.use(createCartRouter(db, optionalCustomer));
+  api.use(createCheckoutRouter(db, options, optionalCustomer));
+  api.use(createPaymentsRouter(db, options));
+  api.use(createAdminOrdersRouter(db, authAdmin, options));
+  api.use(createChatbotRouter(db, authAdmin, optionalCustomer, options));
   app.use('/api', api);
 
   app.use('/api', (_req, res) => {
@@ -45,16 +72,6 @@ export function createApp(db, options = {}) {
   app.use((err, _req, res, _next) => {
     if (err instanceof HttpError) {
       return res.status(err.status).json(err.payload);
-    }
-    if (err instanceof multer.MulterError) {
-      const msg =
-        err.code === 'LIMIT_FILE_SIZE'
-          ? 'Ukuran file maksimal 5MB.'
-          : err.message;
-      return res.status(422).json({
-        message: msg,
-        errors: { bukti_pembayaran: [msg] },
-      });
     }
     if (err?.type === 'entity.parse.failed') {
       return res.status(400).json({ message: 'JSON tidak valid.' });

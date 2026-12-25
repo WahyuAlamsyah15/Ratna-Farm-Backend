@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
+import { createRateLimiter } from '../middleware/rateLimit.js';
 import {
   addError,
   isBlank,
@@ -8,11 +9,12 @@ import {
   throwIfErrors,
 } from '../validate.js';
 
-export function createAuthRouter(db, authAdmin) {
+export function createAuthRouter(db, authAdmin, { tokenTtlHours }) {
   const router = Router();
+  const loginLimiter = createRateLimiter({ windowMs: 60_000, max: 10 });
 
   // POST /api/login
-  router.post('/login', async (req, res) => {
+  router.post('/login', loginLimiter, async (req, res) => {
     const body = req.body || {};
     const username = normalizeInput(body.username);
     const password = body.password;
@@ -52,13 +54,23 @@ export function createAuthRouter(db, authAdmin) {
 
     const plain = crypto.randomBytes(20).toString('hex');
     const hashed = crypto.createHash('sha256').update(plain).digest('hex');
+    const expiresAt = new Date(
+      Date.now() + tokenTtlHours * 60 * 60 * 1000
+    ).toISOString();
 
     const inserted = await db.query(
       `INSERT INTO personal_access_tokens
-         (tokenable_type, tokenable_id, name, token, abilities)
-       VALUES ($1, $2, $3, $4, $5)
+         (tokenable_type, tokenable_id, name, token, abilities, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING id`,
-      ['App\\Models\\Admin', admin.id_admin, 'admin-token', hashed, '["*"]']
+      [
+        'App\\Models\\Admin',
+        admin.id_admin,
+        'admin-token',
+        hashed,
+        '["*"]',
+        expiresAt,
+      ]
     );
 
     const { password_hash: _hidden, ...safeAdmin } = admin;
@@ -70,6 +82,7 @@ export function createAuthRouter(db, authAdmin) {
       data: {
         user: safeAdmin,
         token,
+        expires_at: expiresAt,
       },
     });
   });
