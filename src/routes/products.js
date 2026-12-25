@@ -1,4 +1,7 @@
-import { Router } from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import express, { Router } from 'express';
 import {
   PUBLIC_PRODUCT_SELECT,
   formatPublicProduct,
@@ -15,6 +18,39 @@ import {
 const VARIANTS = new Set(['SEGAR', 'MARINASI']);
 const STATUSES = new Set(['AKTIF', 'HABIS']);
 const PACKAGE_TYPES = new Set(['ECERAN', 'GROSIR']);
+const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
+const SAFE_FILENAME_RE = /^[a-z0-9-]+\.(jpg|png|webp)$/;
+const MIME_BY_EXT = {
+  jpg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+};
+
+function detectImageType(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: 'jpg', mime: 'image/jpeg' };
+  }
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { ext: 'png', mime: 'image/png' };
+  }
+  if (
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { ext: 'webp', mime: 'image/webp' };
+  }
+  return null;
+}
 
 function slugify(text) {
   return String(text || '')
@@ -99,8 +135,78 @@ async function syncPackages(client, productId, packages) {
   }
 }
 
-export function createProductsRouter(db, authAdmin) {
+export function createProductsRouter(db, authAdmin, options = {}) {
   const router = Router();
+  const productUploadDir = path.join(
+    options.uploadDir || path.resolve('storage/uploads'),
+    'produk'
+  );
+  const rawImageParser = express.raw({
+    type: ['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream'],
+    limit: MAX_IMAGE_BYTES,
+  });
+
+  // GET /api/uploads/produk/:filename (sajikan foto produk yang diunggah lokal)
+  router.get('/uploads/produk/:filename', async (req, res) => {
+    const filename = String(req.params.filename || '');
+    if (!SAFE_FILENAME_RE.test(filename)) {
+      return res.status(404).json({ message: 'File tidak ditemukan.' });
+    }
+    const ext = filename.split('.').pop();
+    const filePath = path.join(productUploadDir, filename);
+    try {
+      const buf = await fs.readFile(filePath);
+      res.setHeader('Content-Type', MIME_BY_EXT[ext]);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      return res.send(buf);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return res.status(404).json({ message: 'File tidak ditemukan.' });
+      }
+      throw err;
+    }
+  });
+
+  // POST /api/admin/products/upload (unggah foto produk JPG/PNG/WebP maks 3 MB)
+  router.post('/admin/products/upload', authAdmin, rawImageParser, async (req, res) => {
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      return res.status(422).json({
+        success: false,
+        message: 'File gambar wajib dikirim (JPG, PNG, atau WebP).',
+      });
+    }
+    if (buf.length > MAX_IMAGE_BYTES) {
+      return res.status(413).json({
+        success: false,
+        message: 'Ukuran file maksimal 3 MB.',
+      });
+    }
+    const detected = detectImageType(buf);
+    if (!detected) {
+      return res.status(422).json({
+        success: false,
+        message: 'Format gambar tidak didukung. Gunakan file JPG, PNG, atau WebP asli.',
+      });
+    }
+
+    await fs.mkdir(productUploadDir, { recursive: true });
+    const filename = `produk-${crypto.randomUUID()}.${detected.ext}`;
+    await fs.writeFile(path.join(productUploadDir, filename), buf);
+
+    return res.status(201).json({
+      success: true,
+      message: 'Foto produk berhasil diunggah.',
+      data: {
+        foto_url: `/api/uploads/produk/${filename}`,
+        filename,
+        size: buf.length,
+        mime: detected.mime,
+      },
+    });
+  });
 
   // GET /api/products (1 query produk + 1 query paket_harga, bebas N+1)
   router.get('/products', async (_req, res) => {

@@ -57,7 +57,7 @@ export function createApp(db, options = {}) {
   const api = express.Router();
   api.use(createAuthRouter(db, authAdmin, options));
   api.use(createCustomerAuthRouter(db, authCustomer, options));
-  api.use(createProductsRouter(db, authAdmin));
+  api.use(createProductsRouter(db, authAdmin, options));
   api.use(createCartRouter(db, optionalCustomer));
   api.use(createCheckoutRouter(db, options, optionalCustomer));
   api.use(createPaymentsRouter(db, options));
@@ -75,6 +75,12 @@ export function createApp(db, options = {}) {
     }
     if (err?.type === 'entity.parse.failed') {
       return res.status(400).json({ message: 'JSON tidak valid.' });
+    }
+    if (err?.type === 'entity.too.large') {
+      return res.status(413).json({
+        success: false,
+        message: 'Ukuran file melebihi batas maksimal 3 MB.',
+      });
     }
     console.error(err);
     return res.status(500).json({ message: 'Terjadi kesalahan pada server.' });

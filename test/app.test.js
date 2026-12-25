@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import bcrypt from 'bcryptjs';
 import { createApp } from '../src/app.js';
@@ -1602,4 +1603,70 @@ test('Forgot password via WA OTP resets password, revokes old tokens, and purges
   assert.equal(db.state.pelanggan.length, 1);
   assert.equal(db.state.pelanggan[0].id_pelanggan, 10);
   assert.equal(db.state.pesanan.find((o) => o.id_pesanan === 'RF-OLD-001').id_pelanggan, null);
+});
+
+test('Admin product image upload validates magic bytes, stores locally, and serves safely', async (t) => {
+  const db = createFakeDb();
+  const uploadDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rf-upload-'));
+  const app = createApp(db, { ...TEST_CONFIG, uploadDir });
+  const server = app.listen(0);
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  t.after(async () => {
+    server.close();
+    await fs.rm(uploadDir, { recursive: true, force: true });
+  });
+
+  const loginRes = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'ceo', password: 'secret123' }),
+  });
+  const adminToken = (await loginRes.json()).data.token;
+
+  // Reject unauthenticated upload
+  const noAuth = await fetch(`${base}/api/admin/products/upload`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png' },
+    body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]),
+  });
+  assert.equal(noAuth.status, 401);
+
+  // Reject spoofed non-image payload
+  const spoofed = await fetch(`${base}/api/admin/products/upload`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'image/png',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: Buffer.from('<script>alert(1)</script>'),
+  });
+  assert.equal(spoofed.status, 422);
+
+  // Valid PNG upload succeeds and is served via /api/uploads/produk/:filename
+  const validPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+    'base64'
+  );
+  const upRes = await fetch(`${base}/api/admin/products/upload`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'image/png',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: validPng,
+  });
+  assert.equal(upRes.status, 201);
+  const upData = (await upRes.json()).data;
+  assert.match(upData.foto_url, /^\/api\/uploads\/produk\/produk-[a-f0-9-]+\.png$/);
+
+  const imgRes = await fetch(`${base}${upData.foto_url}`);
+  assert.equal(imgRes.status, 200);
+  assert.equal(imgRes.headers.get('content-type'), 'image/png');
+  assert.equal(imgRes.headers.get('x-content-type-options'), 'nosniff');
+  assert.deepEqual(Buffer.from(await imgRes.arrayBuffer()), validPng);
+
+  // Reject traversal filename
+  const badPath = await fetch(`${base}/api/uploads/produk/..%2Fpackage.json`);
+  assert.equal(badPath.status, 404);
 });

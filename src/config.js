@@ -88,6 +88,7 @@ export function loadServerConfig() {
     host: requireEnv('HOST'),
     port: requirePositiveInt('PORT'),
     corsOrigin: requireEnv('CORS_ORIGIN'),
+    uploadDir: path.resolve(ROOT_DIR, (process.env.UPLOAD_DIR || 'storage/uploads').trim()),
     trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
     timezone: requireEnv('APP_TIMEZONE'),
     tokenTtlHours: requirePositiveInt('TOKEN_TTL_HOURS'),
