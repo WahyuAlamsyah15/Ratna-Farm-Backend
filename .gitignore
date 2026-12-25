@@ -1,0 +1,6 @@
+node_modules/
+.env
+.env.*
+!.env.example
+storage/app/private/bukti-pembayaran/*
+!storage/app/private/bukti-pembayaran/.gitkeep
