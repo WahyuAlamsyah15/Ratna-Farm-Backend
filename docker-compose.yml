@@ -1,0 +1,30 @@
+services:
+  be:
+    build: .
+    image: ratna-farm-be:latest
+    container_name: ratna-farm-be
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${PORT:-8081}:${PORT:-8081}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ratna_farm_uploads:/app/storage/uploads
+    mem_limit: 256m
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:' + (process.env.PORT || 8081) + '/up').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  ratna_farm_uploads:

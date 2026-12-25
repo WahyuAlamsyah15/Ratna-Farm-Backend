@@ -4,3 +4,4 @@ node_modules
 test
 .git
 storage/app/private/bukti-pembayaran/*
+storage/uploads/*
