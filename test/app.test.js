@@ -1192,8 +1192,12 @@ test('BE_V2 full diagram compliance flows', async (t) => {
       }),
     }).then((r) => r.json());
 
-  // 15a. Ignores fromMe=true and ignores stranger who was never contacted by bot first
-  assert.equal((await sendWaWebhook('628123456789@s.whatsapp.net', 'halo', { fromMe: true })).ignored, true);
+  // 15a. Ignores bot's own fromMe echo (keeps session alive) and ignores stranger who was never contacted by bot first
+  const botLastMsg = sentWa.find((m) => m.number === '628123456789')?.text || '';
+  assert.equal(
+    (await sendWaWebhook('628123456789@s.whatsapp.net', botLastMsg, { fromMe: true })).ignored,
+    true
+  );
 
   const strangerMsg = await sendWaWebhook('6281999888777@s.whatsapp.net', 'halo bro', {
     pushName: 'Teman Pribadi',
@@ -1295,6 +1299,58 @@ test('BE_V2 full diagram compliance flows', async (t) => {
   assert.equal(msg12.ignored, true);
   assert.equal(msg12.reason, 'rate_limited');
   assert.equal(sentWa.length, waCountBeforeWarn + 1);
+
+  // 15e. Auto-stop after 3 consecutive non-menu/non-faq messages + human takeover on manual admin reply
+  const escAutoStop = await fetch(`${base}/api/chatbot/escalate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nama: 'Yuki',
+      kontak: '+6285511122233',
+      ringkasan: 'Minta dihubungi admin',
+      alasan: 'MINTA_DIHUBUNGI',
+    }),
+  });
+  assert.equal(escAutoStop.status, 201);
+
+  const miss1 = await sendWaWebhook('6285511122233@s.whatsapp.net', 'nah', { pushName: 'Yuki' });
+  assert.equal(miss1.data.terjawab, false);
+  const miss2 = await sendWaWebhook('6285511122233@s.whatsapp.net', 'sippp', { pushName: 'Yuki' });
+  assert.equal(miss2.data.terjawab, false);
+  const countBeforeMiss3 = sentWa.length;
+  const miss3 = await sendWaWebhook('6285511122233@s.whatsapp.net', 'mantap deh', { pushName: 'Yuki' });
+  assert.equal(miss3.ignored, true);
+  assert.equal(miss3.reason, 'auto_stopped_unmatched');
+  assert.equal(sentWa.length, countBeforeMiss3);
+
+  // Subsequent casual message stays silent after auto-stop
+  const afterAutoStop = await sendWaWebhook('6285511122233@s.whatsapp.net', 'halo bro', {
+    pushName: 'Yuki',
+  });
+  assert.equal(afterAutoStop.ignored, true);
+  assert.equal(afterAutoStop.reason, 'bot_not_initiated');
+
+  // Human takeover: manual admin reply (fromMe=true with non-bot text) immediately stops bot
+  const escTakeover = await fetch(`${base}/api/chatbot/escalate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nama: 'Andi',
+      kontak: '+6285544455566',
+      ringkasan: 'Tanya grosir',
+      alasan: 'MINTA_DIHUBUNGI',
+    }),
+  });
+  assert.equal(escTakeover.status, 201);
+  assert.equal(
+    (await sendWaWebhook('6285544455566@s.whatsapp.net', 'okee nice', { fromMe: true })).ignored,
+    true
+  );
+  const afterAdminTakeover = await sendWaWebhook('6285544455566@s.whatsapp.net', 'sippp', {
+    pushName: 'Andi',
+  });
+  assert.equal(afterAdminTakeover.ignored, true);
+  assert.equal(afterAdminTakeover.reason, 'bot_not_initiated');
 
   // 16. Expiry sweep cancels expired unpaid order and restores stock without DISTINCT + FOR UPDATE
   const c3 = await fetch(`${base}/api/checkout`, {

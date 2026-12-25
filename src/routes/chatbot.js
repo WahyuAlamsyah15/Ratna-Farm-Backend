@@ -8,6 +8,7 @@ import {
   formatOrderTrackingReply,
   formatRupiah,
   isBotInitiated,
+  isBotOutboundMessage,
   isBotSessionClosed,
   markBotInitiated,
   normalizeWaNumber,
@@ -30,6 +31,7 @@ const CLOSINGS = ['terima kasih', 'makasih', 'thanks', 'thank you', 'oke', 'ok',
 
 const WA_RATE_WINDOW_MS = 60 * 1000;
 const WA_RATE_MAX_MSGS = 10;
+const WA_MAX_UNMATCHED_STREAK = 3;
 
 const WA_MENU_TEXT = [
   'Halo! 👋 Selamat datang di *Ratna Farm*.',
@@ -109,7 +111,7 @@ function parseIncomingWhatsApp(body) {
 
     const msgData = Array.isArray(body.data) ? body.data[0] : body.data;
     const key = msgData?.key;
-    if (!key || key.fromMe) return { ignored: true, reason: 'from_me' };
+    if (!key) return { ignored: true, reason: 'missing_key' };
 
     const rawJid = String(key.remoteJid || '');
     if (!rawJid || rawJid.endsWith('@g.us') || rawJid === 'status@broadcast') {
@@ -132,6 +134,18 @@ function parseIncomingWhatsApp(body) {
         m.templateButtonReplyMessage?.selectedDisplayText
     );
     const digits = normalizeWaNumber(phoneJid);
+
+    if (key.fromMe) {
+      return {
+        ignored: true,
+        reason: 'from_me',
+        fromMe: true,
+        messageId: key.id || '',
+        fromDigits: digits,
+        text: text || '',
+      };
+    }
+
     if (!digits || !text) {
       return {
         ignored: true,
@@ -269,8 +283,9 @@ export function createChatbotRouter(
   const escalateLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 5 });
   const { waVerifyToken = '', waAdminPhone = '', evolutionWebhookSecret = '', timezone = 'Asia/Jakarta' } =
     options;
-  // shortcut: in-memory per-sender WA rate limiter, upgrade to Redis if running >1 container
+  // shortcut: in-memory per-sender WA rate limiter & unmatched streak counter, upgrade to Redis if running >1 container
   const waSenderHits = new Map();
+  const unmatchedStreaks = new Map();
 
   function checkWaSenderRateLimit(senderDigits) {
     const now = Date.now();
@@ -552,7 +567,21 @@ export function createChatbotRouter(
 
     const incoming = parseIncomingWhatsApp(req.body);
     if (incoming.ignored) {
-      if (logWa && incoming.reason === 'empty_text') {
+      // Human takeover: jika admin balas manual (fromMe yang bukan echo pesan bot), langsung tutup sesi bot
+      if (
+        incoming.fromMe &&
+        incoming.fromDigits &&
+        incoming.text &&
+        !isBotOutboundMessage({ messageId: incoming.messageId, text: incoming.text })
+      ) {
+        if (isBotInitiated(incoming.fromDigits) || !isBotSessionClosed(incoming.fromDigits)) {
+          endBotSession(incoming.fromDigits);
+          unmatchedStreaks.delete(incoming.fromDigits);
+          if (logWa) {
+            console.log('[WA webhook] admin balas manual -> sesi bot ditutup:', incoming.fromDigits);
+          }
+        }
+      } else if (logWa && incoming.reason === 'empty_text') {
         console.log('[WA webhook] diabaikan (empty_text):', {
           rawJid: incoming.rawJid,
           altJid: incoming.altJid,
@@ -671,11 +700,25 @@ export function createChatbotRouter(
       if (matched) {
         reply = matched.jawaban;
       } else {
+        const streak = (unmatchedStreaks.get(senderDigits) || 0) + 1;
+        if (streak >= WA_MAX_UNMATCHED_STREAK) {
+          unmatchedStreaks.delete(senderDigits);
+          endBotSession(senderDigits);
+          if (logWa) {
+            console.log('[WA webhook] 3x pesan di luar bot -> sesi bot ditutup:', from);
+          }
+          return res.json({ success: true, ignored: true, reason: 'auto_stopped_unmatched' });
+        }
+        unmatchedStreaks.set(senderDigits, streak);
         terjawab = false;
         alasanAlert = 'TIDAK_TERJAWAB';
         reply =
           'Maaf, pertanyaan Anda belum ada di daftar otomatis kami. Pertanyaan sudah diteruskan ke admin Ratna Farm dan akan segera dibalas.\n\n(Ketik *menu* atau *faq* untuk informasi otomatis, atau *selesai* untuk menutup sesi.)';
       }
+    }
+
+    if (terjawab) {
+      unmatchedStreaks.delete(senderDigits);
     }
 
     await db.withTransaction(async (client) => {
@@ -710,6 +753,7 @@ export function createChatbotRouter(
     });
 
     if (closingSession) {
+      unmatchedStreaks.delete(senderDigits);
       endBotSession(senderDigits);
     }
 

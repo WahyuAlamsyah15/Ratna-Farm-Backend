@@ -1,7 +1,10 @@
 const BOT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
-// shortcut: in-memory WA session tracker per process; website escalations also fall back to percakapan table
+const BOT_OUTBOUND_TTL_MS = 30 * 1000;
+// shortcut: in-memory WA session & outbound echo tracker per process; website escalations also fall back to percakapan table
 const botInitiatedSessions = new Map();
 const closedBotSessions = new Map();
+const recentBotMessageIds = new Map();
+const recentBotTexts = new Map();
 
 export function normalizeWaNumber(raw) {
   let digits = String(raw || '')
@@ -60,6 +63,36 @@ export function endBotSession(from) {
   pruneMap(closedBotSessions, now);
   botInitiatedSessions.delete(number);
   closedBotSessions.set(number, now + BOT_SESSION_TTL_MS);
+}
+
+function rememberBotOutbound({ messageId, text }) {
+  const now = Date.now();
+  const exp = now + BOT_OUTBOUND_TTL_MS;
+  if (messageId) {
+    pruneMap(recentBotMessageIds, now);
+    recentBotMessageIds.set(String(messageId), exp);
+  }
+  const cleanText = String(text || '').trim();
+  if (cleanText) {
+    pruneMap(recentBotTexts, now);
+    recentBotTexts.set(cleanText, exp);
+  }
+}
+
+export function isBotOutboundMessage({ messageId, text } = {}) {
+  const now = Date.now();
+  if (messageId) {
+    const exp = recentBotMessageIds.get(String(messageId));
+    if (exp && exp > now) return true;
+    if (exp) recentBotMessageIds.delete(String(messageId));
+  }
+  const cleanText = String(text || '').trim();
+  if (cleanText) {
+    const exp = recentBotTexts.get(cleanText);
+    if (exp && exp > now) return true;
+    if (exp) recentBotTexts.delete(cleanText);
+  }
+  return false;
 }
 
 export function formatRupiah(amount) {
@@ -123,6 +156,9 @@ export async function sendWhatsAppText(waConfig = {}, to, text, opts = {}) {
   if (!number || !text) return false;
   const shouldInitiate = opts.initiateSession !== false && !isLid;
 
+  // Catat teks keluar sebelum HTTP selesai agar echo webhook fromMe tidak salah dianggap balasan manual admin
+  rememberBotOutbound({ text });
+
   if (typeof waConfig.waSender === 'function') {
     await waConfig.waSender({ number, text });
     if (shouldInitiate) markBotInitiated(number);
@@ -150,8 +186,10 @@ export async function sendWhatsAppText(waConfig = {}, to, text, opts = {}) {
           `Evolution API sendText gagal (${res.status}) untuk ${number}:`,
           errBody.slice(0, 300)
         );
-      } else if (shouldInitiate) {
-        markBotInitiated(number);
+      } else {
+        const payload = await res.json().catch(() => null);
+        if (payload?.key?.id) rememberBotOutbound({ messageId: payload.key.id });
+        if (shouldInitiate) markBotInitiated(number);
       }
       return res.ok;
     } catch (err) {
