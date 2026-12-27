@@ -125,11 +125,27 @@ function validatePackages(raw, errors) {
 
 async function syncPackages(client, productId, packages) {
   if (packages === undefined) return;
-  await client.query('DELETE FROM paket_harga WHERE id_produk = $1', [productId]);
+  if (packages.length === 0) {
+    await client.query('DELETE FROM paket_harga WHERE id_produk = $1', [productId]);
+    return;
+  }
+
+  const keepWeights = packages.map((pkg) => pkg.berat_kg);
+  await client.query(
+    `DELETE FROM paket_harga
+     WHERE id_produk = $1
+       AND NOT (berat_kg = ANY($2::numeric[]))`,
+    [productId, keepWeights]
+  );
+
   for (const pkg of packages) {
     await client.query(
       `INSERT INTO paket_harga (id_produk, jenis, berat_kg, harga_paket)
-       VALUES ($1, $2, $3, $4)`,
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (id_produk, berat_kg)
+       DO UPDATE SET jenis = EXCLUDED.jenis,
+                     harga_paket = EXCLUDED.harga_paket,
+                     diperbarui_pada = NOW()`,
       [productId, pkg.jenis, pkg.berat_kg, pkg.harga_paket]
     );
   }

@@ -12,6 +12,7 @@ import { createCheckoutRouter } from './routes/checkout.js';
 import { createPaymentsRouter } from './routes/payments.js';
 import { createAdminOrdersRouter } from './routes/adminOrders.js';
 import { createChatbotRouter } from './routes/chatbot.js';
+import { SWAGGER_UI_HTML, createOpenApiSpec } from './openapi.js';
 import { HttpError } from './validate.js';
 
 export function createApp(db, options = {}) {
@@ -49,6 +50,14 @@ export function createApp(db, options = {}) {
   app.use(express.urlencoded({ extended: false }));
 
   app.get('/up', (_req, res) => res.json({ ok: true }));
+  app.get('/api/docs.json', (req, res) => {
+    const serverUrl = `${req.protocol}://${req.get('host')}`;
+    return res.json(createOpenApiSpec(serverUrl));
+  });
+  app.get('/api/docs', (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(SWAGGER_UI_HTML);
+  });
 
   const authAdmin = createAuthAdmin(db);
   const authCustomer = createAuthCustomer(db);

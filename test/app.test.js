@@ -274,15 +274,35 @@ function createFakeDb() {
       return { rows: state.paket_harga.filter((pk) => pk.id_paket === Number(params[0])) };
     }
     if (q.startsWith('DELETE FROM paket_harga WHERE id_produk')) {
-      state.paket_harga = state.paket_harga.filter((pk) => pk.id_produk !== Number(params[0]));
+      if (q.includes('AND NOT (berat_kg = ANY')) {
+        const keep = new Set((params[1] || []).map((w) => Number(w).toFixed(2)));
+        state.paket_harga = state.paket_harga.filter(
+          (pk) =>
+            pk.id_produk !== Number(params[0]) || keep.has(Number(pk.berat_kg).toFixed(2))
+        );
+      } else {
+        state.paket_harga = state.paket_harga.filter((pk) => pk.id_produk !== Number(params[0]));
+      }
       return { rows: [] };
     }
     if (q.startsWith('INSERT INTO paket_harga')) {
+      const pid = Number(params[0]);
+      const beratStr = Number(params[2]).toFixed(2);
+      const existing = q.includes('ON CONFLICT')
+        ? state.paket_harga.find(
+            (pk) => pk.id_produk === pid && Number(pk.berat_kg).toFixed(2) === beratStr
+          )
+        : null;
+      if (existing) {
+        existing.jenis = params[1];
+        existing.harga_paket = Number(params[3]).toFixed(2);
+        return { rows: [existing] };
+      }
       const pk = {
         id_paket: state.nextPaketId++,
-        id_produk: Number(params[0]),
+        id_produk: pid,
         jenis: params[1],
-        berat_kg: Number(params[2]).toFixed(2),
+        berat_kg: beratStr,
         harga_paket: Number(params[3]).toFixed(2),
       };
       state.paket_harga.push(pk);
@@ -367,6 +387,11 @@ function createFakeDb() {
       const p = state.produk.find((x) => x.id_produk === Number(params[1]));
       if (p) p.stok_kg = Number(params[0]).toFixed(2);
       return { rows: [] };
+    }
+    if (q.startsWith('UPDATE produk SET')) {
+      const id = Number(params[params.length - 1]);
+      const p = state.produk.find((x) => x.id_produk === id);
+      return { rows: p ? [{ ...p }] : [] };
     }
 
     // Orders & details
@@ -827,9 +852,38 @@ test('BE_V2 full diagram compliance flows', async (t) => {
   const base = `http://127.0.0.1:${port}`;
   t.after(() => server.close());
 
-  // 1. Constraint migration exists
+  // 1. Constraint & FK migrations exist
   const sql2 = await fs.readFile(path.resolve('migrations/002_constraints.sql'), 'utf8');
   assert.match(sql2, /idx_paket_harga_produk_berat/);
+  const sql4 = await fs.readFile(path.resolve('migrations/004_fk_and_indexes.sql'), 'utf8');
+  assert.match(sql4, /detail_pesanan_id_paket_fkey/);
+  assert.match(sql4, /ON DELETE SET NULL/);
+  assert.match(sql4, /item_keranjang_id_paket_fkey/);
+  assert.match(sql4, /ON DELETE CASCADE/);
+
+  // 1b. Swagger UI & OpenAPI JSON spec are served cleanly
+  const docsJsonRes = await fetch(`${base}/api/docs.json`);
+  assert.equal(docsJsonRes.status, 200);
+  const spec = await docsJsonRes.json();
+  assert.equal(spec.openapi, '3.0.3');
+  assert.equal(spec.servers[0].url, base);
+  for (const p of [
+    '/up',
+    '/api/login',
+    '/api/customer/register/otp',
+    '/api/customer/forgot-password/reset',
+    '/api/admin/products/upload',
+    '/api/checkout',
+    '/api/payments/webhook',
+    '/api/chatbot/whatsapp/webhook',
+  ]) {
+    assert.ok(spec.paths[p], `Missing OpenAPI path: ${p}`);
+  }
+  const docsHtmlRes = await fetch(`${base}/api/docs`);
+  assert.equal(docsHtmlRes.status, 200);
+  const docsHtml = await docsHtmlRes.text();
+  assert.match(docsHtml, /SwaggerUIBundle/);
+  assert.match(docsHtml, /\/api\/docs\.json/);
 
   // 2. Admin login works for peran = 'CEO'
   const loginRes = await fetch(`${base}/api/login`, {
@@ -1669,4 +1723,25 @@ test('Admin product image upload validates magic bytes, stores locally, and serv
   // Reject traversal filename
   const badPath = await fetch(`${base}/api/uploads/produk/..%2Fpackage.json`);
   assert.equal(badPath.status, 404);
+
+  // Admin product update upserts paket_harga in place without changing existing id_paket
+  const updPkg = await fetch(`${base}/api/admin/products/1`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({
+      paket_harga: [
+        { jenis: 'GROSIR', berat_kg: 20, harga_paket: 650000 },
+        { jenis: 'GROSIR', berat_kg: 50, harga_paket: 1550000 },
+      ],
+    }),
+  });
+  assert.equal(updPkg.status, 200);
+  const updPkgData = (await updPkg.json()).data;
+  const pkg20 = updPkgData.paket_harga.find((p) => p.berat_kg === 20);
+  assert.equal(pkg20.id_paket, 1);
+  assert.equal(pkg20.harga_paket, 650000);
+  assert.equal(updPkgData.paket_harga.length, 2);
 });
