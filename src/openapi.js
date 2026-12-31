@@ -62,7 +62,7 @@ export function createOpenApiSpec(serverUrl = 'http://localhost:8081') {
             stok_kg: { type: 'number', nullable: true, example: 50 },
             foto_url: { type: 'string', maxLength: 255, example: '/api/uploads/produk/produk-uuid.jpg' },
             deskripsi: { type: 'string', example: 'Ikan nila segar dari kolam bioflok.' },
-            status: { type: 'string', enum: ['AKTIF', 'HABIS'] },
+            status: { type: 'string', enum: ['AKTIF', 'HABIS', 'DIARSIPKAN'] },
             label: { type: 'string', nullable: true, maxLength: 50, example: 'Paling Laris' },
             lama_po_hari: { type: 'integer', minimum: 0, example: 0 },
             id_produk_sumber: { type: 'integer', nullable: true, example: null },
@@ -281,7 +281,7 @@ export function createOpenApiSpec(serverUrl = 'http://localhost:8081') {
         },
         delete: {
           tags: ['Admin Produk'],
-          summary: 'Hapus produk (soft-disable HABIS jika punya riwayat pesanan; tolak jika sumber marinasi)',
+          summary: 'Hapus produk (otomatis pindah ke DIARSIPKAN jika punya riwayat pesanan; tolak jika sumber marinasi aktif)',
           security: authAdmin,
           parameters: [
             { name: 'product', in: 'path', required: true, schema: { type: 'integer' }, example: 1 },
@@ -378,10 +378,26 @@ export function createOpenApiSpec(serverUrl = 'http://localhost:8081') {
           responses: { 200: { description: 'Hasil perhitungan ongkir' }, 422: { description: 'Di luar area Jabodetabek / input tidak valid' } },
         },
       },
+      '/api/checkout/otp': {
+        post: {
+          tags: ['Checkout & Pesanan'],
+          summary: 'Kirim kode OTP 6 digit ke WhatsApp untuk verifikasi checkout tanpa login',
+          description: 'Cooldown 5 menit per nomor, maks 2x tanpa verifikasi per 24 jam, rate limit 5x/15 menit per IP.',
+          requestBody: jsonBody({
+            type: 'object',
+            required: ['nama_penerima', 'no_kontak'],
+            properties: {
+              nama_penerima: { type: 'string', example: 'Budi Santoso' },
+              no_kontak: { type: 'string', example: '+628123456789' },
+            },
+          }),
+          responses: { 200: { description: 'OTP terkirim ke WA' }, 422: { description: 'Validasi gagal' }, 429: { description: 'Cooldown / batas harian / rate limited' }, 503: { description: 'Gagal kirim WA' } },
+        },
+      },
       '/api/checkout': {
         post: {
           tags: ['Checkout & Pesanan'],
-          summary: 'Buat pesanan baru (via items[] langsung atau X-Cart-Session)',
+          summary: 'Buat pesanan baru (pelanggan login bebas OTP; guest wajib kode OTP WA 6 digit)',
           parameters: [cartSessionParam],
           requestBody: jsonBody({
             type: 'object',
@@ -389,6 +405,7 @@ export function createOpenApiSpec(serverUrl = 'http://localhost:8081') {
             properties: {
               nama_penerima: { type: 'string', example: 'Budi Santoso' },
               no_kontak: { type: 'string', example: '+628123456789' },
+              otp: { type: 'string', pattern: '^\\d{6}$', description: 'Wajib diisi jika checkout tanpa login', example: '123456' },
               metode_terima: { type: 'string', enum: ['DIANTAR', 'AMBIL_SENDIRI'] },
               alamat_lengkap: { type: 'string', example: 'Jl. Melawai No. 5' },
               kota_kabupaten: { type: 'string', example: 'Jakarta Selatan' },
@@ -447,7 +464,7 @@ export function createOpenApiSpec(serverUrl = 'http://localhost:8081') {
       '/api/payments/{id_pesanan}/qris': {
         post: {
           tags: ['Pembayaran'],
-          summary: 'Buat QRIS baru atau Bayar Ulang via Midtrans Core API',
+          summary: 'Buat QRIS baru atau Bayar Ulang (Midtrans dinamis atau QRIS Statis)',
           parameters: [
             { name: 'id_pesanan', in: 'path', required: true, schema: { type: 'string' }, example: 'RF-20261225-DEMO01' },
           ],
@@ -459,7 +476,56 @@ export function createOpenApiSpec(serverUrl = 'http://localhost:8081') {
               },
             },
           },
-          responses: { 200: { description: 'QRIS aktif digunakan ulang' }, 201: { description: 'QRIS baru dibuat' }, 409: { description: 'Sudah terbayar' }, 503: { description: 'Midtrans belum dikonfigurasi' } },
+          responses: { 200: { description: 'QRIS aktif digunakan ulang' }, 201: { description: 'QRIS baru dibuat' }, 409: { description: 'Sudah terbayar / bukti sedang diverifikasi' } },
+        },
+      },
+      '/api/payments/{id_pesanan}/proof': {
+        post: {
+          tags: ['Pembayaran'],
+          summary: 'Unggah foto bukti transfer QRIS statis (JPG/PNG/WebP maks 3 MB, wajib header X-Order-Contact)',
+          parameters: [
+            { name: 'id_pesanan', in: 'path', required: true, schema: { type: 'string' }, example: 'RF-20261225-DEMO01' },
+            { name: 'X-Order-Contact', in: 'header', required: true, schema: { type: 'string' }, description: 'Nomor WhatsApp pemesan untuk verifikasi kepemilikan' },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'image/jpeg': { schema: { type: 'string', format: 'binary' } },
+              'image/png': { schema: { type: 'string', format: 'binary' } },
+              'image/webp': { schema: { type: 'string', format: 'binary' } },
+            },
+          },
+          responses: { 200: { description: 'Bukti diterima & diteruskan ke WA admin dan pembeli' }, 403: { description: 'Nomor WA tidak cocok' }, 409: { description: 'Bukti sudah diunggah / sudah terbayar' }, 422: { description: 'Bukan file gambar valid' } },
+        },
+      },
+      '/api/admin/uploads/bukti/{filename}': {
+        get: {
+          tags: ['Admin Pesanan & Laporan'],
+          summary: 'Ambil file foto bukti transfer pelanggan (khusus admin)',
+          security: authAdmin,
+          parameters: [
+            { name: 'filename', in: 'path', required: true, schema: { type: 'string' }, example: 'bukti-uuid.jpg' },
+          ],
+          responses: { 200: { description: 'Binary gambar bukti transfer' }, 401: { description: 'Unauthenticated' }, 404: { description: 'File tidak ditemukan' } },
+        },
+      },
+      '/api/admin/orders/{id_pesanan}/payment': {
+        put: {
+          tags: ['Admin Pesanan & Laporan'],
+          summary: 'Verifikasi manual pembayaran QRIS statis oleh admin (TERBAYAR / GAGAL)',
+          security: authAdmin,
+          parameters: [
+            { name: 'id_pesanan', in: 'path', required: true, schema: { type: 'string' }, example: 'RF-20261225-DEMO01' },
+          ],
+          requestBody: jsonBody({
+            type: 'object',
+            required: ['status_bayar'],
+            properties: {
+              status_bayar: { type: 'string', enum: ['TERBAYAR', 'GAGAL'] },
+              catatan: { type: 'string', nullable: true, maxLength: 255 },
+            },
+          }),
+          responses: { 200: { description: 'Status pembayaran diperbarui & notif WA terkirim' }, 409: { description: 'Sudah terverifikasi / bukan BELUM_DIBAYAR' }, 422: { description: 'Pesanan dibatalkan / validasi gagal' } },
         },
       },
       '/api/payments/{id_pesanan}/status': {
@@ -695,6 +761,47 @@ export function createOpenApiSpec(serverUrl = 'http://localhost:8081') {
             { name: 'id', in: 'path', required: true, schema: { type: 'integer' }, example: 1 },
           ],
           responses: { 200: { description: 'Alert ditandai DITINDAKLANJUTI' }, 404: { description: 'Alert tidak ditemukan' } },
+        },
+      },
+
+      // ===== Admin Keamanan & Blokir IP =====
+      '/api/admin/ip-blocks': {
+        get: {
+          tags: ['Admin Keamanan'],
+          summary: 'Daftar IP terblokir, anomali terkini, dan seluruh IP yang pernah memesan',
+          security: authAdmin,
+          responses: okResp('Daftar IP terblokir, anomali terkini, dan IP pemesan'),
+        },
+        post: {
+          tags: ['Admin Keamanan'],
+          summary: 'Blokir alamat IP secara manual (sementara atau permanen)',
+          security: authAdmin,
+          requestBody: jsonBody({
+            type: 'object',
+            required: ['ip'],
+            properties: {
+              ip: { type: 'string', example: '203.0.113.10' },
+              alasan: { type: 'string', maxLength: 255, example: 'Spam pesanan palsu' },
+              durasi_menit: {
+                type: 'integer',
+                nullable: true,
+                description: 'Durasi blokir dalam menit (kosong/0 untuk permanen)',
+                example: 1440,
+              },
+            },
+          }),
+          responses: { 201: { description: 'IP berhasil diblokir' }, 422: { description: 'Format IP / durasi tidak valid' } },
+        },
+      },
+      '/api/admin/ip-blocks/{ip}': {
+        delete: {
+          tags: ['Admin Keamanan'],
+          summary: 'Buka blokir alamat IP',
+          security: authAdmin,
+          parameters: [
+            { name: 'ip', in: 'path', required: true, schema: { type: 'string' }, example: '203.0.113.10' },
+          ],
+          responses: { 200: { description: 'Blokir IP berhasil dibuka' }, 404: { description: 'IP tidak ditemukan' }, 422: { description: 'Format IP tidak valid' } },
         },
       },
     },

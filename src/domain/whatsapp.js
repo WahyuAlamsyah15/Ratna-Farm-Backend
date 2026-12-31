@@ -8,12 +8,19 @@ const recentBotTexts = new Map();
 
 export function normalizeWaNumber(raw) {
   let digits = String(raw || '')
-    .split('@')[0]
+    .split(/[:@]/)[0]
     .replace(/\D/g, '');
   if (!digits) return '';
   if (digits.startsWith('0')) digits = `62${digits.slice(1)}`;
   else if (digits.startsWith('8')) digits = `62${digits}`;
   return digits.length >= 8 ? digits : '';
+}
+
+export function maskWaNumber(raw) {
+  const digits = normalizeWaNumber(raw);
+  if (!digits) return '***';
+  if (digits.length <= 7) return `+${digits.slice(0, 3)}****`;
+  return `+${digits.slice(0, 5)}****${digits.slice(-3)}`;
 }
 
 function pruneMap(map, now) {
@@ -219,6 +226,74 @@ export async function sendWhatsAppText(waConfig = {}, to, text, opts = {}) {
   return false;
 }
 
+// Mengirim gambar + caption lewat Evolution API /message/sendMedia (fallback teks bila gagal)
+export async function sendWhatsAppImage(
+  waConfig = {},
+  to,
+  { buffer, mimetype, fileName = 'bukti.jpg', caption = '' } = {},
+  opts = {}
+) {
+  const rawTo = String(to || '').trim();
+  const isLid = rawTo.endsWith('@lid');
+  const number = isLid ? rawTo : normalizeWaNumber(rawTo);
+  if (!number) return false;
+  const shouldInitiate = opts.initiateSession !== false && !isLid;
+
+  if (caption) rememberBotOutbound({ text: caption });
+
+  if (typeof waConfig.waSender === 'function') {
+    await waConfig.waSender({
+      number,
+      text: caption,
+      mimetype,
+      fileName,
+      mediaBase64: Buffer.isBuffer(buffer) ? buffer.toString('base64') : null,
+    });
+    if (shouldInitiate) markBotInitiated(number);
+    return true;
+  }
+
+  const { evolutionApiUrl, evolutionApiKey, evolutionInstance } = waConfig;
+  if (evolutionApiUrl && evolutionApiKey && evolutionInstance && Buffer.isBuffer(buffer)) {
+    try {
+      const url = `${evolutionApiUrl}/message/sendMedia/${encodeURIComponent(evolutionInstance)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        signal: AbortSignal.timeout(10_000),
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: evolutionApiKey,
+        },
+        body: JSON.stringify({
+          number,
+          mediatype: 'image',
+          mimetype: mimetype || 'image/jpeg',
+          caption,
+          media: buffer.toString('base64'),
+          fileName,
+        }),
+      });
+      if (res.ok) {
+        const payload = await res.json().catch(() => null);
+        if (payload?.key?.id) rememberBotOutbound({ messageId: payload.key.id });
+        if (shouldInitiate) markBotInitiated(number);
+        return true;
+      }
+      const errBody = await res.text().catch(() => '');
+      console.warn(
+        `Evolution API sendMedia gagal (${res.status}) untuk ${number}:`,
+        errBody.slice(0, 300)
+      );
+    } catch (err) {
+      console.warn('Evolution API sendMedia error:', err.message);
+    }
+  }
+
+  // Fallback ke teks agar admin tetap menerima notifikasi jika sendMedia gagal
+  if (caption) return sendWhatsAppText(waConfig, to, caption, opts);
+  return false;
+}
+
 export function formatPaymentPaidMessage(order, timeZone = 'Asia/Jakarta') {
   const lines = [
     `✅ *Pembayaran Diterima — Ratna Farm*`,
@@ -378,4 +453,56 @@ export function formatResetPasswordOtpMessage({ nama, otp, ttlMinutes = 5 }) {
     '',
     `Kode berlaku selama *${ttlMinutes} menit*. Abaikan pesan ini jika Anda tidak meminta reset password, dan jangan bagikan kode ini kepada siapa pun.`,
   ].join('\n');
+}
+
+export function formatCheckoutOtpMessage({ nama, otp, ttlMinutes = 5 }) {
+  return [
+    `🔐 *Kode OTP Verifikasi Pesanan — Ratna Farm*`,
+    '',
+    `Halo *${nama}*, masukkan kode berikut di halaman Checkout untuk memverifikasi nomor WhatsApp dan membuat pesanan Anda:`,
+    '',
+    `*${otp}*`,
+    '',
+    `Kode berlaku selama *${ttlMinutes} menit*. Abaikan pesan ini jika Anda tidak sedang memesan di Ratna Farm.`,
+  ].join('\n');
+}
+
+export function formatAdminPaymentProofMessage(order) {
+  return [
+    `💳 *Bukti Pembayaran Masuk — Ratna Farm*`,
+    '',
+    `• ID Pesanan: *#${order.id_pesanan}*`,
+    `• Pemesan: ${order.nama_penerima}`,
+    `• WhatsApp: ${order.no_kontak}`,
+    `• Total: *${formatRupiah(order.total)}*`,
+    '',
+    'Mohon cek mutasi QRIS merchant lalu klik *Konfirmasi Lunas* atau *Tolak Bukti* di Panel Admin.',
+  ].join('\n');
+}
+
+export function formatCustomerProofSubmittedMessage(order) {
+  return [
+    `🧾 *Pesanan & Bukti Pembayaran Diterima — Ratna Farm*`,
+    '',
+    `Halo *${order.nama_penerima}*, terima kasih! Pesanan dan bukti transfer Anda sudah kami terima.`,
+    `• ID Pesanan: *#${order.id_pesanan}*`,
+    `• Total: *${formatRupiah(order.total)}*`,
+    `• Status: *Menunggu Verifikasi Admin*`,
+    '',
+    'Admin akan segera memverifikasi pembayaran Anda dan mengirimkan konfirmasi lewat WhatsApp ini. Simpan kode pesanan di atas — Anda bisa mengirim kodenya kapan saja di chat ini atau lewat menu *Lacak Pesanan* di website untuk cek status terbaru.',
+  ].join('\n');
+}
+
+export function formatPaymentRejectedMessage(order, catatan) {
+  const lines = [
+    `⚠️ *Bukti Pembayaran Perlu Diperbaiki — Ratna Farm*`,
+    '',
+    `Halo *${order.nama_penerima}*, bukti transfer untuk pesanan *#${order.id_pesanan}* belum dapat kami verifikasi.`,
+  ];
+  if (catatan) lines.push(`• Catatan admin: _${catatan}_`);
+  lines.push(
+    '',
+    'Silakan buka menu *Lacak Pesanan* di website dengan kode di atas untuk mengunggah ulang bukti pembayaran Anda.'
+  );
+  return lines.join('\n');
 }

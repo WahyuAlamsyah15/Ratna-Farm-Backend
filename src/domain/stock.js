@@ -116,7 +116,7 @@ export async function releaseExpiredOrders(db) {
          AND EXISTS (
            SELECT 1 FROM pembayaran pay
            WHERE pay.id_pesanan = p.id_pesanan
-             AND pay.status_bayar = 'BELUM_DIBAYAR'
+             AND pay.status_bayar IN ('BELUM_DIBAYAR', 'GAGAL')
              AND pay.kedaluwarsa_pada IS NOT NULL
              AND pay.kedaluwarsa_pada <= NOW()
          )
@@ -124,7 +124,10 @@ export async function releaseExpiredOrders(db) {
            SELECT 1 FROM pembayaran p2
            WHERE p2.id_pesanan = p.id_pesanan
              AND (p2.status_bayar = 'TERBAYAR'
-                  OR (p2.status_bayar = 'BELUM_DIBAYAR' AND p2.kedaluwarsa_pada > NOW()))
+                  OR (p2.status_bayar IN ('BELUM_DIBAYAR', 'GAGAL')
+                      AND p2.kedaluwarsa_pada > NOW())
+                  OR (p2.status_bayar = 'BELUM_DIBAYAR'
+                      AND p2.bukti_ref LIKE '/api/admin/uploads/bukti/%'))
          )
        FOR UPDATE OF p SKIP LOCKED`
     );

@@ -4,15 +4,18 @@ import bcrypt from 'bcryptjs';
 import {
   formatRegisterOtpMessage,
   formatResetPasswordOtpMessage,
+  maskWaNumber,
   normalizeWaNumber,
   sendWhatsAppText,
 } from '../domain/whatsapp.js';
-import { createRateLimiter } from '../middleware/rateLimit.js';
+import { createRateLimiter, getClientIp } from '../middleware/rateLimit.js';
 import {
   addError,
+  hashOtp,
   isBlank,
   normalizeInput,
   throwIfErrors,
+  verifyOtpHash,
 } from '../validate.js';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -23,14 +26,11 @@ const OTP_COOLDOWN_MS = OTP_TTL_MS;
 const OTP_ABANDON_WINDOW_MS = 24 * 60 * 60 * 1000;
 const OTP_MAX_UNVERIFIED_PER_DAY = 2;
 const OTP_MAX_ATTEMPTS = 5;
+const LOGIN_LOCK_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILED = 5;
+const DUMMY_BCRYPT_HASH =
+  '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
 export const INACTIVE_CUSTOMER_DAYS = 90;
-
-function maskWaNumber(raw) {
-  const digits = normalizeWaNumber(raw);
-  if (!digits) return '***';
-  if (digits.length <= 7) return `+${digits.slice(0, 3)}****`;
-  return `+${digits.slice(0, 5)}****${digits.slice(-3)}`;
-}
 
 // Menghapus akun pelanggan yang tidak aktif melewati batas hari tanpa merusak data pesanan/omzet
 export async function purgeInactiveCustomers(db, inactiveDays = INACTIVE_CUSTOMER_DAYS) {
@@ -70,18 +70,6 @@ export async function purgeInactiveCustomers(db, inactiveDays = INACTIVE_CUSTOME
   });
 }
 
-function hashOtp(salt, otp) {
-  return crypto.createHash('sha256').update(`${salt}:${otp}`).digest();
-}
-
-function verifyOtpHash(expectedBuf, salt, candidate) {
-  const actualBuf = hashOtp(salt, candidate);
-  return (
-    actualBuf.length === expectedBuf.length &&
-    crypto.timingSafeEqual(actualBuf, expectedBuf)
-  );
-}
-
 function validateRegisterFields(body = {}, { requireOtp = false } = {}) {
   const nama = normalizeInput(body.nama);
   const rawEmail = normalizeInput(body.email);
@@ -117,6 +105,8 @@ function validateRegisterFields(body = {}, { requireOtp = false } = {}) {
   }
   if (typeof password !== 'string' || password.length < 8) {
     addError(errors, 'password', 'Password minimal 8 karakter.');
+  } else if (password.length > 72) {
+    addError(errors, 'password', 'Password maksimal 72 karakter.');
   }
   if (requireOtp && (typeof otp !== 'string' || !OTP_RE.test(otp))) {
     addError(errors, 'otp', 'Kode OTP harus 6 digit angka.');
@@ -186,8 +176,9 @@ async function hydrateCustomerOrders(db, orders) {
 
   return orders.map((o) => {
     const pay = payMap.get(o.id_pesanan) || null;
+    const { ip_pemesan: _hiddenIp, ...safeOrder } = o;
     return {
-      ...o,
+      ...safeOrder,
       status_bayar: pay?.status_bayar ?? 'BELUM_DIBAYAR',
       metode_bayar: pay?.metode ?? 'QRIS',
       waktu_bayar: pay?.waktu_bayar ?? null,
@@ -201,16 +192,26 @@ async function hydrateCustomerOrders(db, orders) {
 }
 
 export function createCustomerAuthRouter(db, authCustomer, options = {}) {
-  const { tokenTtlHours } = options;
+  const { tokenTtlHours, ipGuard = null } = options;
   const otpCooldownMs = options.otpCooldownMs ?? OTP_COOLDOWN_MS;
   const router = Router();
-  const authLimiter = createRateLimiter({ windowMs: 60_000, max: 15 });
-  const otpLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 5 });
+  const authLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 15,
+    onLimit: (req) =>
+      ipGuard?.recordAnomaly(req, 'Rate limit autentikasi pelanggan terlampaui'),
+  });
+  const otpLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 5,
+    onLimit: (req) => ipGuard?.recordAnomaly(req, 'Rate limit OTP WhatsApp terlampaui'),
+  });
 
-  // shortcut: in-memory OTP store & 24h unverified tracker per process, upgrade to DB/Redis if running >1 container
+  // shortcut: in-memory OTP & failed-login lockout per process, upgrade to DB/Redis if running >1 container
   const pendingOtps = new Map();
   const lastSentByPhone = new Map();
   const unverifiedByPhone = new Map();
+  const failedLogins = new Map();
 
   function pruneOtpMaps(now) {
     if (pendingOtps.size > 500) {
@@ -246,7 +247,7 @@ export function createCustomerAuthRouter(db, authCustomer, options = {}) {
           success: false,
           message:
             'Nomor WhatsApp ini sudah terlalu sering meminta OTP tanpa verifikasi. Coba lagi dalam 24 jam.',
-          data: { retry_after_seconds: retryAfter },
+          data: { retry_after_seconds: retryAfter, otp_active: false },
         },
       };
     }
@@ -263,7 +264,7 @@ export function createCustomerAuthRouter(db, authCustomer, options = {}) {
         payload: {
           success: false,
           message: `Kode OTP sebelumnya masih berlaku. Cek WhatsApp Anda atau tunggu ${tunggu} untuk minta kode baru.`,
-          data: { retry_after_seconds: retryAfter },
+          data: { retry_after_seconds: retryAfter, otp_active: true },
         },
       };
     }
@@ -377,12 +378,6 @@ export function createCustomerAuthRouter(db, authCustomer, options = {}) {
     const { nama, email, noWhatsapp, normalizedWa, password, otp } =
       validateRegisterFields(req.body, { requireOtp: true });
 
-    const otpKey = `reg:${email}|${normalizedWa}`;
-    const verified = checkAndConsumeOtp(otpKey, normalizedWa, otp);
-    if (!verified.ok) {
-      return res.status(422).json({ success: false, message: verified.message });
-    }
-
     const existing = await db.query(
       'SELECT 1 FROM pelanggan WHERE LOWER(email) = $1 LIMIT 1',
       [email]
@@ -394,13 +389,30 @@ export function createCustomerAuthRouter(db, authCustomer, options = {}) {
       });
     }
 
+    const otpKey = `reg:${email}|${normalizedWa}`;
+    const verified = checkAndConsumeOtp(otpKey, normalizedWa, otp);
+    if (!verified.ok) {
+      return res.status(422).json({ success: false, message: verified.message });
+    }
+
     const passwordHash = await bcrypt.hash(password, 10);
-    const inserted = await db.query(
-      `INSERT INTO pelanggan (nama, email, no_whatsapp, password_hash)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id_pelanggan, nama, email, no_whatsapp, dibuat_pada, diperbarui_pada`,
-      [nama, email, noWhatsapp, passwordHash]
-    );
+    let inserted;
+    try {
+      inserted = await db.query(
+        `INSERT INTO pelanggan (nama, email, no_whatsapp, password_hash)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id_pelanggan, nama, email, no_whatsapp, dibuat_pada, diperbarui_pada`,
+        [nama, email, noWhatsapp, passwordHash]
+      );
+    } catch (err) {
+      if (err?.code === '23505') {
+        return res.status(422).json({
+          success: false,
+          message: 'Email sudah terdaftar. Silakan masuk.',
+        });
+      }
+      throw err;
+    }
 
     return res.status(201).json({
       success: true,
@@ -478,6 +490,8 @@ export function createCustomerAuthRouter(db, authCustomer, options = {}) {
     }
     if (typeof password !== 'string' || password.length < 8) {
       addError(errors, 'password', 'Password baru minimal 8 karakter.');
+    } else if (password.length > 72) {
+      addError(errors, 'password', 'Password baru maksimal 72 karakter.');
     }
     throwIfErrors(errors);
 
@@ -533,8 +547,29 @@ export function createCustomerAuthRouter(db, authCustomer, options = {}) {
     }
     if (typeof password !== 'string' || password.length === 0) {
       addError(errors, 'password', 'Password wajib diisi.');
+    } else if (password.length > 72) {
+      addError(errors, 'password', 'Password maksimal 72 karakter.');
     }
     throwIfErrors(errors);
+
+    const now = Date.now();
+    if (failedLogins.size > 1000) {
+      for (const [k, entry] of failedLogins.entries()) {
+        if (entry.resetAt <= now) failedLogins.delete(k);
+      }
+    }
+    const lockKey = `${getClientIp(req)}:${email}`;
+    const lockEntry = failedLogins.get(lockKey);
+    if (lockEntry && lockEntry.resetAt > now && lockEntry.count >= LOGIN_MAX_FAILED) {
+      const retryAfter = Math.max(1, Math.ceil((lockEntry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfter));
+      return res.status(429).json({
+        success: false,
+        message:
+          'Terlalu banyak percobaan login gagal. Tunggu 15 menit sebelum mencoba lagi.',
+        retry_after_seconds: retryAfter,
+      });
+    }
 
     const { rows } = await db.query(
       'SELECT * FROM pelanggan WHERE LOWER(email) = $1 LIMIT 1',
@@ -542,19 +577,25 @@ export function createCustomerAuthRouter(db, authCustomer, options = {}) {
     );
     const customer = rows[0];
 
-    const valid =
-      customer &&
-      (await bcrypt.compare(
-        password,
-        String(customer.password_hash).replace(/^\$2y\$/, '$2a$')
-      ));
+    const hashToCheck = customer
+      ? String(customer.password_hash).replace(/^\$2y\$/, '$2a$')
+      : DUMMY_BCRYPT_HASH;
+    const matched = await bcrypt.compare(password, hashToCheck);
+    const valid = Boolean(customer && matched);
 
     if (!valid) {
+      const nextEntry =
+        !lockEntry || lockEntry.resetAt <= now
+          ? { count: 1, resetAt: now + LOGIN_LOCK_WINDOW_MS }
+          : { count: lockEntry.count + 1, resetAt: lockEntry.resetAt };
+      failedLogins.set(lockKey, nextEntry);
       return res.status(401).json({
         success: false,
         message: 'Email atau password salah.',
       });
     }
+
+    failedLogins.delete(lockKey);
 
     const plain = crypto.randomBytes(20).toString('hex');
     const hashed = crypto.createHash('sha256').update(plain).digest('hex');

@@ -33,6 +33,21 @@ const TEST_CONFIG = {
   },
 };
 
+async function requestCheckoutOtp(base, sentWa, { nama = 'Tamu', phone, ip } = {}) {
+  const before = sentWa.length;
+  const headers = { 'Content-Type': 'application/json' };
+  if (ip) headers['X-Forwarded-For'] = ip;
+  const res = await fetch(`${base}/api/checkout/otp`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ nama_penerima: nama, no_kontak: phone }),
+  });
+  if (res.status !== 200) return { res, otp: null };
+  const msg = sentWa.slice(before).find((m) => m.text.includes('Kode OTP Verifikasi Pesanan'));
+  const match = msg?.text.match(/\*(\d{6})\*/);
+  return { res, otp: match ? match[1] : null };
+}
+
 function createFakeDb() {
   const adminHash = bcrypt.hashSync('secret123', 4).replace(/^\$2[ab]\$/, '$2y$');
   const state = {
@@ -117,6 +132,7 @@ function createFakeDb() {
     percakapan: [],
     pesan_chat: [],
     alert_admin: [],
+    ip_terblokir: [],
   };
 
   function joinSource(p) {
@@ -156,6 +172,11 @@ function createFakeDb() {
       };
     }
     if (q.startsWith('INSERT INTO pelanggan')) {
+      if (state.pelanggan.some((c) => c.email.toLowerCase() === String(params[1]).toLowerCase())) {
+        const err = new Error('duplicate key value violates unique constraint');
+        err.code = '23505';
+        throw err;
+      }
       const nowIso = new Date().toISOString();
       const cust = {
         id_pelanggan: state.nextCustomerId++,
@@ -235,6 +256,14 @@ function createFakeDb() {
         'SELECT id, tokenable_type, tokenable_id, expires_at FROM personal_access_tokens'
       )
     ) {
+      if (params.length === 2) {
+        const bi = BigInt(String(params[0]));
+        if (bi > 9223372036854775807n || bi < -9223372036854775808n) {
+          const err = new Error('value is out of range for type bigint');
+          err.code = '22003';
+          throw err;
+        }
+      }
       const rows =
         params.length === 2
           ? state.tokens.filter(
@@ -270,7 +299,10 @@ function createFakeDb() {
       }
       return { rows: [...state.paket_harga] };
     }
-    if (q.startsWith('SELECT id_paket, id_produk FROM paket_harga WHERE id_paket')) {
+    if (
+      q.startsWith('SELECT id_paket, id_produk FROM paket_harga WHERE id_paket') ||
+      q.startsWith('SELECT id_paket, id_produk, berat_kg FROM paket_harga WHERE id_paket')
+    ) {
       return { rows: state.paket_harga.filter((pk) => pk.id_paket === Number(params[0])) };
     }
     if (q.startsWith('DELETE FROM paket_harga WHERE id_produk')) {
@@ -310,6 +342,11 @@ function createFakeDb() {
     }
     if (q.startsWith('SELECT p.id_produk, p.slug, p.nama')) {
       if (q.includes('WHERE p.id_produk = $1')) {
+        if (Number(params[0]) > 2147483647) {
+          const err = new Error('value is out of range for type integer');
+          err.code = '22003';
+          throw err;
+        }
         return {
           rows: state.produk
             .filter((p) => p.id_produk === Number(params[0]) && p.status === 'AKTIF')
@@ -338,9 +375,14 @@ function createFakeDb() {
       };
     }
     if (q.startsWith('SELECT 1 FROM produk WHERE id_produk_sumber')) {
+      const onlyNonArchived = q.includes("status <> 'DIARSIPKAN'");
       return {
         rows: state.produk
-          .filter((p) => p.id_produk_sumber === Number(params[0]))
+          .filter(
+            (p) =>
+              p.id_produk_sumber === Number(params[0]) &&
+              (!onlyNonArchived || p.status !== 'DIARSIPKAN')
+          )
           .map(() => ({ '?column?': 1 })),
       };
     }
@@ -362,6 +404,7 @@ function createFakeDb() {
       return { rows: state.produk.map((p) => ({ ...p })) };
     }
     if (
+      q.startsWith('SELECT id_produk, varian, status FROM produk WHERE id_produk') ||
       q.startsWith('SELECT id_produk, varian FROM produk WHERE id_produk') ||
       q.startsWith('SELECT id_produk FROM produk WHERE id_produk') ||
       q.startsWith('SELECT * FROM produk WHERE id_produk = $1')
@@ -383,15 +426,63 @@ function createFakeDb() {
           .map((p) => ({ ...p })),
       };
     }
+    if (q.startsWith('INSERT INTO produk')) {
+      if (state.produk.some((x) => x.slug === params[0])) {
+        const err = new Error('duplicate key value violates unique constraint');
+        err.code = '23505';
+        throw err;
+      }
+      const p = {
+        id_produk: state.nextProductId++,
+        slug: params[0],
+        nama: params[1],
+        kategori: params[2],
+        varian: params[3],
+        harga_per_kg: Number(params[4]).toFixed(2),
+        stok_kg: params[5] == null ? null : Number(params[5]).toFixed(2),
+        foto_url: params[6],
+        deskripsi: params[7],
+        status: params[8],
+        label: params[9],
+        lama_po_hari: params[10],
+        id_produk_sumber: params[11],
+        dibuat_pada: new Date().toISOString(),
+        diperbarui_pada: new Date().toISOString(),
+      };
+      state.produk.push(p);
+      return { rows: [p] };
+    }
     if (q.startsWith('UPDATE produk SET stok_kg = $1')) {
       const p = state.produk.find((x) => x.id_produk === Number(params[1]));
       if (p) p.stok_kg = Number(params[0]).toFixed(2);
       return { rows: [] };
     }
+    if (q.startsWith("UPDATE produk SET status = 'DIARSIPKAN'")) {
+      const p = state.produk.find((x) => x.id_produk === Number(params[0]));
+      if (p) p.status = 'DIARSIPKAN';
+      return { rows: p ? [{ ...p }] : [] };
+    }
     if (q.startsWith('UPDATE produk SET')) {
       const id = Number(params[params.length - 1]);
       const p = state.produk.find((x) => x.id_produk === id);
+      if (p) {
+        const setClause = q.slice('UPDATE produk SET '.length, q.indexOf(' WHERE '));
+        for (const part of setClause.split(',')) {
+          const m = part.trim().match(/^([a-z_]+)\s*=\s*\$(\d+)$/);
+          if (m) p[m[1]] = params[Number(m[2]) - 1];
+        }
+      }
       return { rows: p ? [{ ...p }] : [] };
+    }
+    if (q.startsWith('DELETE FROM item_keranjang WHERE id_produk')) {
+      state.item_keranjang = state.item_keranjang.filter(
+        (x) => x.id_produk !== Number(params[0])
+      );
+      return { rows: [] };
+    }
+    if (q.startsWith('DELETE FROM produk WHERE id_produk')) {
+      state.produk = state.produk.filter((x) => x.id_produk !== Number(params[0]));
+      return { rows: [] };
     }
 
     // Orders & details
@@ -470,12 +561,44 @@ function createFakeDb() {
       };
     }
     if (q.startsWith("SELECT * FROM pesanan WHERE status_pesanan <> 'DIBATALKAN'")) {
+      const lookbackDays = params[0] != null ? Number(params[0]) : null;
+      const cutoff = lookbackDays ? Date.now() - lookbackDays * 24 * 60 * 60 * 1000 : 0;
       return {
-        rows: state.pesanan.filter((o) => o.status_pesanan !== 'DIBATALKAN'),
+        rows: state.pesanan.filter(
+          (o) =>
+            o.status_pesanan !== 'DIBATALKAN' &&
+            (!cutoff || new Date(o.tanggal).getTime() >= cutoff)
+        ),
       };
     }
-    if (q.startsWith('SELECT * FROM pesanan ORDER BY tanggal DESC')) {
-      return { rows: [...state.pesanan] };
+    if (q.startsWith('SELECT * FROM pesanan') && q.includes('ORDER BY tanggal DESC')) {
+      let rows = [...state.pesanan].sort((a, b) =>
+        String(b.tanggal).localeCompare(String(a.tanggal))
+      );
+      let idx = 0;
+      if (q.includes('status_pesanan = $')) {
+        const statusVal = params[idx++];
+        rows = rows.filter((o) => o.status_pesanan === statusVal);
+      }
+      if (q.includes('SELECT pay.status_bayar FROM pembayaran pay')) {
+        const bayarVal = params[idx++];
+        rows = rows.filter((o) => {
+          const latestPay = state.pembayaran
+            .filter((p) => p.id_pesanan === o.id_pesanan)
+            .sort((a, b) => b.id_pembayaran - a.id_pembayaran)[0];
+          return (latestPay?.status_bayar ?? 'BELUM_DIBAYAR') === bayarVal;
+        });
+      }
+      if (q.includes('id_pesanan ILIKE')) {
+        const needle = String(params[idx++] || '').replace(/^%|%$/g, '').toLowerCase();
+        rows = rows.filter(
+          (o) =>
+            o.id_pesanan.toLowerCase().includes(needle) ||
+            o.nama_penerima.toLowerCase().includes(needle)
+        );
+      }
+      const limit = params[idx] != null ? Number(params[idx]) : rows.length;
+      return { rows: rows.slice(0, limit) };
     }
     if (q.startsWith('INSERT INTO pesanan')) {
       const order = {
@@ -492,6 +615,7 @@ function createFakeDb() {
         status_pesanan: 'BARU',
         is_preorder: params[9],
         estimasi_siap: null,
+        ip_pemesan: params[10] ?? null,
       };
       state.pesanan.push(order);
       return { rows: [order] };
@@ -509,16 +633,19 @@ function createFakeDb() {
           const pays = state.pembayaran.filter((p) => p.id_pesanan === o.id_pesanan);
           const hasExpired = pays.some(
             (p) =>
-              p.status_bayar === 'BELUM_DIBAYAR' &&
+              (p.status_bayar === 'BELUM_DIBAYAR' || p.status_bayar === 'GAGAL') &&
               p.kedaluwarsa_pada &&
               new Date(p.kedaluwarsa_pada).getTime() <= now
           );
           const hasPaidOrActive = pays.some(
             (p) =>
               p.status_bayar === 'TERBAYAR' ||
-              (p.status_bayar === 'BELUM_DIBAYAR' &&
+              ((p.status_bayar === 'BELUM_DIBAYAR' || p.status_bayar === 'GAGAL') &&
                 p.kedaluwarsa_pada &&
-                new Date(p.kedaluwarsa_pada).getTime() > now)
+                new Date(p.kedaluwarsa_pada).getTime() > now) ||
+              (p.status_bayar === 'BELUM_DIBAYAR' &&
+                typeof p.bukti_ref === 'string' &&
+                p.bukti_ref.startsWith('/api/admin/uploads/bukti/'))
           );
           return hasExpired && !hasPaidOrActive;
         })
@@ -612,17 +739,30 @@ function createFakeDb() {
 
     // Payments
     if (q.startsWith('INSERT INTO pembayaran')) {
-      const pay = {
-        id_pembayaran: state.nextPaymentId++,
-        id_pesanan: params[0],
-        metode: params[1],
-        jumlah: params[2],
-        status_bayar: 'BELUM_DIBAYAR',
-        qris_url: null,
-        kedaluwarsa_pada: params[3],
-        waktu_bayar: null,
-        bukti_ref: null,
-      };
+      const isStaticOrRetry = q.includes("VALUES ($1, 'QRIS', $2, 'BELUM_DIBAYAR'");
+      const pay = isStaticOrRetry
+        ? {
+            id_pembayaran: state.nextPaymentId++,
+            id_pesanan: params[0],
+            metode: 'QRIS',
+            jumlah: params[1],
+            status_bayar: 'BELUM_DIBAYAR',
+            qris_url: params[2] ?? null,
+            kedaluwarsa_pada: params[3] ?? null,
+            waktu_bayar: null,
+            bukti_ref: params[4] ?? null,
+          }
+        : {
+            id_pembayaran: state.nextPaymentId++,
+            id_pesanan: params[0],
+            metode: params[1],
+            jumlah: params[2],
+            status_bayar: 'BELUM_DIBAYAR',
+            qris_url: null,
+            kedaluwarsa_pada: params[3],
+            waktu_bayar: null,
+            bukti_ref: null,
+          };
       state.pembayaran.push(pay);
       return { rows: [pay] };
     }
@@ -663,16 +803,51 @@ function createFakeDb() {
           .sort((a, b) => b.id_pembayaran - a.id_pembayaran),
       };
     }
+    if (q.startsWith('UPDATE pembayaran SET qris_url = $1, diperbarui_pada = NOW()')) {
+      const p = state.pembayaran.find((x) => x.id_pembayaran === Number(params[1]));
+      if (p) p.qris_url = params[0];
+      return { rows: [] };
+    }
+    if (q.startsWith('UPDATE pembayaran SET bukti_ref = $1')) {
+      const p = state.pembayaran.find((x) => x.id_pembayaran === Number(params[1]));
+      if (p) p.bukti_ref = params[0];
+      return { rows: [] };
+    }
     if (q.startsWith("UPDATE pembayaran SET status_bayar = 'TERBAYAR'")) {
-      const p = state.pembayaran.find((x) => x.id_pembayaran === Number(params[2]));
+      const hasBukti = q.includes('bukti_ref = $2');
+      const id = Number(hasBukti ? params[2] : params[1]);
+      const p = state.pembayaran.find((x) => x.id_pembayaran === id);
       if (p) {
         p.status_bayar = 'TERBAYAR';
         p.waktu_bayar = params[0];
-        p.bukti_ref = params[1];
+        if (hasBukti) p.bukti_ref = params[1];
+      }
+      return { rows: [] };
+    }
+    if (q.startsWith("UPDATE pembayaran SET status_bayar = 'DIKEMBALIKAN'")) {
+      for (const p of state.pembayaran) {
+        if (p.id_pesanan === params[0] && p.status_bayar === 'TERBAYAR') {
+          p.status_bayar = 'DIKEMBALIKAN';
+        }
       }
       return { rows: [] };
     }
     if (q.startsWith("UPDATE pembayaran SET status_bayar = 'GAGAL'")) {
+      if (q.includes('WHERE id_pembayaran = $2')) {
+        const p = state.pembayaran.find((x) => x.id_pembayaran === Number(params[1]));
+        if (p) {
+          p.status_bayar = 'GAGAL';
+          const retryMs = new Date(params[0]).getTime();
+          const prevMs = p.kedaluwarsa_pada ? new Date(p.kedaluwarsa_pada).getTime() : 0;
+          p.kedaluwarsa_pada = new Date(Math.max(prevMs, retryMs)).toISOString();
+        }
+        return { rows: [] };
+      }
+      if (q.includes('WHERE id_pembayaran = $1')) {
+        const p = state.pembayaran.find((x) => x.id_pembayaran === Number(params[0]));
+        if (p) p.status_bayar = 'GAGAL';
+        return { rows: [] };
+      }
       const ids = Array.isArray(params[0]) ? new Set(params[0]) : new Set([params[0]]);
       for (const p of state.pembayaran) {
         if (ids.has(p.id_pesanan) && p.status_bayar === 'BELUM_DIBAYAR') {
@@ -749,6 +924,13 @@ function createFakeDb() {
       state.percakapan.push(c);
       return { rows: [c] };
     }
+    if (q.startsWith('SELECT 1 FROM pesanan WHERE REGEXP_REPLACE(no_kontak')) {
+      const candidates = new Set(params[0] || []);
+      const hitPesanan = state.pesanan.some((o) =>
+        candidates.has(String(o.no_kontak || '').replace(/\D/g, ''))
+      );
+      return { rows: hitPesanan ? [{ '?column?': 1 }] : [] };
+    }
     if (q.startsWith("SELECT 1 FROM percakapan WHERE kanal = 'WEBSITE'")) {
       const candidates = new Set(params[0] || []);
       const hit = state.percakapan.some(
@@ -761,11 +943,23 @@ function createFakeDb() {
     }
     if (q.startsWith('SELECT id_percakapan FROM percakapan WHERE id_percakapan')) {
       return {
-        rows: state.percakapan.filter((c) => c.id_percakapan === Number(params[0])),
+        rows: state.percakapan.filter(
+          (c) =>
+            c.id_percakapan === Number(params[0]) &&
+            c.kanal === 'WEBSITE' &&
+            (c.id_pengirim === params[1] ||
+              (params[2] != null && c.id_pelanggan === Number(params[2])))
+        ),
       };
     }
     if (q.startsWith('UPDATE percakapan SET nama_calon_mitra')) {
-      const c = state.percakapan.find((x) => x.id_percakapan === Number(params[3]));
+      const c = state.percakapan.find(
+        (x) =>
+          x.id_percakapan === Number(params[3]) &&
+          x.kanal === 'WEBSITE' &&
+          (x.id_pengirim === params[4] ||
+            (params[2] != null && x.id_pelanggan === Number(params[2])))
+      );
       if (c) {
         c.nama_calon_mitra = params[0];
         c.kontak = params[1];
@@ -827,6 +1021,89 @@ function createFakeDb() {
         a.id_admin_penindak = params[0];
       }
       return { rows: a ? [a] : [] };
+    }
+
+    // Per-order IP history with product names for admin security page
+    if (q.startsWith('SELECT p.id_pesanan, p.ip_pemesan AS ip,')) {
+      const sorted = [...state.pesanan]
+        .filter((o) => o.ip_pemesan)
+        .sort((a, b) => String(b.tanggal).localeCompare(String(a.tanggal)))
+        .slice(0, 300);
+      const rows = sorted.map((o) => {
+        const produkSet = new Set();
+        for (const d of state.detail_pesanan) {
+          if (d.id_pesanan !== o.id_pesanan) continue;
+          const pr = state.produk.find((x) => x.id_produk === d.id_produk);
+          if (pr?.nama) produkSet.add(pr.nama);
+        }
+        return {
+          id_pesanan: o.id_pesanan,
+          ip: o.ip_pemesan,
+          nama_penerima: o.nama_penerima,
+          no_kontak: o.no_kontak,
+          tanggal: o.tanggal,
+          status_pesanan: o.status_pesanan,
+          total: o.total,
+          produk: Array.from(produkSet),
+        };
+      });
+      return { rows };
+    }
+
+    // Active unpaid orders per phone
+    if (q.startsWith('SELECT COUNT(DISTINCT p.id_pesanan)::int AS total FROM pesanan p')) {
+      const candidates = new Set(params[0] || []);
+      const ids = new Set();
+      for (const o of state.pesanan) {
+        if (o.status_pesanan !== 'BARU') continue;
+        const digits = String(o.no_kontak || '').replace(/\D/g, '');
+        if (!candidates.has(digits)) continue;
+        const hasUnpaid = state.pembayaran.some(
+          (pay) => pay.id_pesanan === o.id_pesanan && pay.status_bayar === 'BELUM_DIBAYAR'
+        );
+        if (hasUnpaid) ids.add(o.id_pesanan);
+      }
+      return { rows: [{ total: ids.size }] };
+    }
+
+    // IP blocks (ip_terblokir)
+    if (q.startsWith('SELECT ip, alasan, sumber, jumlah_anomali, diblokir_pada, berakhir_pada, id_admin FROM ip_terblokir')) {
+      if (q.includes('WHERE ip = $1')) {
+        return { rows: state.ip_terblokir.filter((r) => r.ip === params[0]) };
+      }
+      return {
+        rows: [...state.ip_terblokir].sort((a, b) =>
+          b.diblokir_pada.localeCompare(a.diblokir_pada)
+        ),
+      };
+    }
+    if (q.startsWith('INSERT INTO ip_terblokir')) {
+      const nowIso = new Date().toISOString();
+      const row = {
+        ip: params[0],
+        alasan: params[1],
+        sumber: params[2],
+        jumlah_anomali: Number(params[3] || 0),
+        diblokir_pada: nowIso,
+        berakhir_pada: params[4] ?? null,
+        id_admin: params[5] ?? null,
+      };
+      const idx = state.ip_terblokir.findIndex((r) => r.ip === row.ip);
+      if (idx >= 0) state.ip_terblokir[idx] = row;
+      else state.ip_terblokir.push(row);
+      return { rows: [row] };
+    }
+    if (q.startsWith('DELETE FROM ip_terblokir WHERE berakhir_pada IS NOT NULL')) {
+      const now = Date.now();
+      state.ip_terblokir = state.ip_terblokir.filter(
+        (r) => !r.berakhir_pada || new Date(r.berakhir_pada).getTime() > now
+      );
+      return { rows: [] };
+    }
+    if (q.startsWith('DELETE FROM ip_terblokir WHERE ip = $1')) {
+      const found = state.ip_terblokir.filter((r) => r.ip === params[0]);
+      state.ip_terblokir = state.ip_terblokir.filter((r) => r.ip !== params[0]);
+      return { rows: found.map((r) => ({ ip: r.ip })) };
     }
 
     throw new Error(`Unhandled fake query: ${q}`);
@@ -1111,12 +1388,18 @@ test('BE_V2 full diagram compliance flows', async (t) => {
   assert.equal(report.totalPendapatan, 660000 + 67500);
 
   // 11. Unpaid order cancellation restores stock
+  const { otp: otpSiti } = await requestCheckoutOtp(base, sentWa, {
+    nama: 'Siti',
+    phone: '+62811111111',
+  });
+  assert.ok(otpSiti);
   const c2 = await fetch(`${base}/api/checkout`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       nama_penerima: 'Siti',
       no_kontak: '+62811111111',
+      otp: otpSiti,
       metode_terima: 'AMBIL_SENDIRI',
       metode: 'QRIS',
       items: [{ slug: 'nila-merah-fresh', jumlah_kg: 3.5 }],
@@ -1127,7 +1410,7 @@ test('BE_V2 full diagram compliance flows', async (t) => {
 
   const cancelRes = await fetch(`${base}/api/orders/${o2.id_pesanan}/cancel`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Order-Contact': '+62811111111' },
     body: JSON.stringify({}),
   });
   assert.equal(cancelRes.status, 200);
@@ -1166,6 +1449,18 @@ test('BE_V2 full diagram compliance flows', async (t) => {
     }),
   });
   assert.equal(badEsc.status, 422);
+
+  const longEsc = await fetch(`${base}/api/chatbot/escalate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nama: 'Calon Mitra',
+      kontak: '+628999888777',
+      ringkasan: 'a'.repeat(1001),
+      alasan: 'MINTA_DIHUBUNGI',
+    }),
+  });
+  assert.equal(longEsc.status, 422);
 
   const escRes = await fetch(`${base}/api/chatbot/escalate`, {
     method: 'POST',
@@ -1260,24 +1555,56 @@ test('BE_V2 full diagram compliance flows', async (t) => {
   assert.equal(strangerMsg.ignored, true);
   assert.equal(strangerMsg.reason, 'bot_not_initiated');
 
-  // Stranger sending an RF-... order code gets direct tracking reply without opening a general bot session
+  // Unregistered stranger sending an RF-... order code is silently ignored (not in DB)
   const strangerTrackOk = await sendWaWebhook('6281999888777@s.whatsapp.net', orderBody.id_pesanan, {
-    pushName: 'Pelanggan Baru',
+    pushName: 'Orang Asing',
   });
-  assert.match(strangerTrackOk.data.reply, /Sedang Diproses/);
+  assert.equal(strangerTrackOk.ignored, true);
+  assert.equal(strangerTrackOk.reason, 'phone_not_registered');
 
   const strangerTrackMissing = await sendWaWebhook('6281999888777@s.whatsapp.net', 'RF-20261225-DEMO01', {
-    pushName: 'Pelanggan Baru',
+    pushName: 'Orang Asing',
   });
-  assert.match(strangerTrackMissing.data.reply, /Maaf, kode pesanan \*#RF-20261225-DEMO01\* tidak ditemukan/);
+  assert.equal(strangerTrackMissing.ignored, true);
+  assert.equal(strangerTrackMissing.reason, 'phone_not_registered');
 
-  const strangerChatAfterTrack = await sendWaWebhook('6281999888777@s.whatsapp.net', 'halo lagi', {
-    pushName: 'Pelanggan Baru',
+  // Unregistered user inside an active bot session gets polite refusal instead of order data
+  const unregActiveTrack = await sendWaWebhook('628999888777@s.whatsapp.net', orderBody.id_pesanan, {
+    pushName: 'Calon Mitra',
   });
-  assert.equal(strangerChatAfterTrack.ignored, true);
-  assert.equal(strangerChatAfterTrack.reason, 'bot_not_initiated');
+  assert.match(unregActiveTrack.data.reply, /hanya dapat digunakan oleh nomor WhatsApp yang sudah terdaftar/);
 
-  // Evolution API v2.3.x @lid with remoteJidAlt + ephemeralMessage + Webhook By Events path
+  // Evolution API v2.3.x @lid with remoteJidAlt + ephemeralMessage + Webhook By Events path:
+  // phone present only in pelanggan (not in pesanan) is still ignored; once in pesanan.no_kontak it replies
+  db.state.pelanggan.push({
+    id_pelanggan: 99,
+    nama: 'Yuki',
+    email: 'yuki@example.com',
+    no_whatsapp: '08888777666',
+    password_hash: 'x',
+    terakhir_aktif_pada: new Date().toISOString(),
+  });
+  const pelangganOnlyTrack = await sendWaWebhook('628888777666@s.whatsapp.net', orderBody.id_pesanan, {
+    pushName: 'Yuki',
+  });
+  assert.equal(pelangganOnlyTrack.ignored, true);
+  assert.equal(pelangganOnlyTrack.reason, 'phone_not_registered');
+
+  db.state.pesanan.push({
+    id_pesanan: 'RF-YUKI-001',
+    id_pelanggan: 99,
+    tanggal: new Date().toISOString(),
+    nama_penerima: 'Yuki',
+    no_kontak: '08888777666',
+    catatan: null,
+    metode_terima: 'AMBIL_SENDIRI',
+    jarak_km: 0,
+    biaya_ongkir: 0,
+    total: 35000,
+    status_pesanan: 'SELESAI',
+    is_preorder: false,
+    estimasi_siap: null,
+  });
   const lidEphemeralRes = await fetch(`${base}/api/chatbot/whatsapp/webhook/messages-upsert`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1286,22 +1613,36 @@ test('BE_V2 full diagram compliance flows', async (t) => {
       data: {
         key: {
           remoteJid: '149283746512345@lid',
-          remoteJidAlt: '628888777666@s.whatsapp.net',
+          remoteJidAlt: '628888777666:12@s.whatsapp.net',
           fromMe: false,
         },
         pushName: 'Yuki',
         message: {
           ephemeralMessage: {
             message: {
-              extendedTextMessage: { text: orderBody.id_pesanan },
+              extendedTextMessage: { text: 'RF-YUKI-001' },
             },
           },
         },
       },
     }),
   }).then((r) => r.json());
-  assert.match(lidEphemeralRes.data.reply, /Sedang Diproses/);
+  assert.match(lidEphemeralRes.data.reply, /Selesai/);
   assert.equal(sentWa[sentWa.length - 1].number, '628888777666');
+
+  // IDOR guard: registered user (Yuki) CANNOT read Budi's order via WA bot
+  const idorWaTrack = await sendWaWebhook('628888777666@s.whatsapp.net', orderBody.id_pesanan, {
+    pushName: 'Yuki',
+  });
+  assert.match(idorWaTrack.data.reply, /tidak ditemukan/);
+  assert.doesNotMatch(idorWaTrack.data.reply, /Sedang Diproses/);
+
+  // Registered user who only sent RF-... still does NOT get a general chat session
+  const regChatAfterTrack = await sendWaWebhook('628888777666@s.whatsapp.net', 'halo lagi', {
+    pushName: 'Yuki',
+  });
+  assert.equal(regChatAfterTrack.ignored, true);
+  assert.equal(regChatAfterTrack.reason, 'bot_not_initiated');
 
   // 15b. Bot-initiated customer (Budi, contacted via OTP & order notif) can track valid & invalid orders, menu, FAQ
   const trackWa = await sendWaWebhook('628123456789@s.whatsapp.net', `lacak ${orderBody.id_pesanan}`);
@@ -1332,8 +1673,8 @@ test('BE_V2 full diagram compliance flows', async (t) => {
   assert.equal(afterClose.ignored, true);
   assert.equal(afterClose.reason, 'bot_not_initiated');
 
-  // 15d. Per-sender WA rate limiter allows 10 msgs/min, warns once on 11th, silently drops 12th
-  for (let i = 0; i < 10; i += 1) {
+  // 15d. Per-sender WA rate limiter allows 10 msgs/min (1 already sent above + 9 here), warns once on 11th, silently drops 12th
+  for (let i = 0; i < 9; i += 1) {
     const res = await sendWaWebhook('628999888777@s.whatsapp.net', 'menu', {
       pushName: 'Calon Mitra',
     });
@@ -1408,12 +1749,18 @@ test('BE_V2 full diagram compliance flows', async (t) => {
   assert.equal(afterAdminTakeover.reason, 'bot_not_initiated');
 
   // 16. Expiry sweep cancels expired unpaid order and restores stock without DISTINCT + FOR UPDATE
+  const { otp: otpExpired } = await requestCheckoutOtp(base, sentWa, {
+    nama: 'Expired Test',
+    phone: '+628122223333',
+  });
+  assert.ok(otpExpired);
   const c3 = await fetch(`${base}/api/checkout`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       nama_penerima: 'Expired Test',
       no_kontak: '+628122223333',
+      otp: otpExpired,
       metode_terima: 'AMBIL_SENDIRI',
       metode: 'QRIS',
       items: [{ slug: 'nila-merah-fresh', jumlah_kg: 2 }],
@@ -1744,4 +2091,1545 @@ test('Admin product image upload validates magic bytes, stores locally, and serv
   assert.equal(pkg20.id_paket, 1);
   assert.equal(pkg20.harga_paket, 650000);
   assert.equal(updPkgData.paket_harga.length, 2);
+});
+
+test('Static QRIS guest checkout, proof upload to admin WA, expiry protection, and admin verification', async (t) => {
+  const db = createFakeDb();
+  const sentWa = [];
+  const uploadDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rf-proof-'));
+  const app = createApp(db, {
+    ...TEST_CONFIG,
+    midtransServerKey: '',
+    midtransApiUrl: '',
+    staticQrisUrl: '/qris-statis.png',
+    waAdminPhone: '6281500009999',
+    uploadDir,
+    waSender: async (msg) => sentWa.push(msg),
+  });
+  const server = app.listen(0);
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  t.after(async () => {
+    server.close();
+    await fs.rm(uploadDir, { recursive: true, force: true });
+  });
+
+  // 1. Guest checkout without login (requires WA OTP verification first; contains marinasi Pre-Order)
+  const { otp: guestOtp } = await requestCheckoutOtp(base, sentWa, {
+    nama: 'Guest Pembeli',
+    phone: '+6282199998888',
+  });
+  assert.ok(guestOtp);
+  const coRes = await fetch(`${base}/api/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nama_penerima: 'Guest Pembeli',
+      no_kontak: '+6282199998888',
+      otp: guestOtp,
+      metode_terima: 'AMBIL_SENDIRI',
+      metode: 'QRIS',
+      items: [{ slug: 'nila-marinasi-original', jumlah_kg: 2 }],
+    }),
+  });
+  assert.equal(coRes.status, 201);
+  const order = (await coRes.json()).data;
+
+  // 2. Static QRIS endpoint returns mode STATIC (no 503) and does NOT spam WA on popup open
+  const waCountBeforeQris = sentWa.length;
+  const qrisRes = await fetch(`${base}/api/payments/${order.id_pesanan}/qris`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(qrisRes.status, 200);
+  const qrisData = (await qrisRes.json()).data;
+  assert.equal(qrisData.mode, 'STATIC');
+  assert.equal(qrisData.qris_url, '/qris-statis.png');
+  assert.equal(qrisData.bukti_terunggah, false);
+  assert.equal(sentWa.length, waCountBeforeQris);
+
+  const validPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+    'base64'
+  );
+
+  // 3. Proof upload rejects wrong WhatsApp number (403) and spoofed file (422)
+  const wrongPhone = await fetch(`${base}/api/payments/${order.id_pesanan}/proof`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png', 'X-Order-Contact': '089999999999' },
+    body: validPng,
+  });
+  assert.equal(wrongPhone.status, 403);
+
+  const spoofProof = await fetch(`${base}/api/payments/${order.id_pesanan}/proof`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png', 'X-Order-Contact': '082199998888' },
+    body: Buffer.from('not-an-image'),
+  });
+  assert.equal(spoofProof.status, 422);
+
+  // 4. Valid guest proof upload saves privately, sends image+caption to WA_ADMIN_PHONE, & protects from expiry sweep
+  const upProof = await fetch(`${base}/api/payments/${order.id_pesanan}/proof`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png', 'X-Order-Contact': '082199998888' },
+    body: validPng,
+  });
+  assert.equal(upProof.status, 200);
+  const upProofData = (await upProof.json()).data;
+  assert.equal(upProofData.bukti_terunggah, true);
+  assert.equal(upProofData.admin_wa_notified, true);
+  assert.equal(upProofData.customer_wa_notified, true);
+  assert.ok(
+    sentWa.some(
+      (m) =>
+        m.number === '6281500009999' &&
+        m.text.includes(order.id_pesanan) &&
+        m.mediaBase64 === validPng.toString('base64')
+    )
+  );
+  assert.ok(
+    sentWa.some(
+      (m) =>
+        m.number === '6282199998888' &&
+        m.text.includes(order.id_pesanan) &&
+        m.text.includes('Menunggu Verifikasi Admin')
+    )
+  );
+
+  // Expiry sweep must NOT cancel an order that already uploaded proof
+  const payRow = db.state.pembayaran.find((p) => p.id_pesanan === order.id_pesanan);
+  payRow.kedaluwarsa_pada = new Date(Date.now() - 60_000).toISOString();
+  assert.equal(await releaseExpiredOrders(db), 0);
+
+  // Public order lookup exposes bukti_terunggah boolean but NOT private bukti_ref URL
+  const pubOrder = await (await fetch(`${base}/api/orders/${order.id_pesanan}`)).json();
+  assert.equal(pubOrder.data.bukti_terunggah, true);
+  assert.equal(pubOrder.data.bukti_ref, undefined);
+
+  // 5. Private proof file requires admin auth
+  const noAuthProof = await fetch(`${base}${payRow.bukti_ref}`);
+  assert.equal(noAuthProof.status, 401);
+
+  const loginRes = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'ceo', password: 'secret123' }),
+  });
+  const adminToken = (await loginRes.json()).data.token;
+
+  const authProof = await fetch(`${base}${payRow.bukti_ref}`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(authProof.status, 200);
+  assert.deepEqual(Buffer.from(await authProof.arrayBuffer()), validPng);
+
+  // 6. Admin rejects proof -> notifies guest WA -> guest can re-upload -> admin confirms TERBAYAR
+  const rejectRes = await fetch(`${base}/api/admin/orders/${order.id_pesanan}/payment`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ status_bayar: 'GAGAL', catatan: 'Nominal kurang Rp 5.000' }),
+  });
+  assert.equal(rejectRes.status, 200);
+  assert.ok(
+    sentWa.some(
+      (m) => m.number === '6282199998888' && m.text.includes('Nominal kurang Rp 5.000')
+    )
+  );
+
+  const reUpload = await fetch(`${base}/api/payments/${order.id_pesanan}/proof`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png', 'X-Order-Contact': '082199998888' },
+    body: validPng,
+  });
+  assert.equal(reUpload.status, 200);
+
+  const confirmRes = await fetch(`${base}/api/admin/orders/${order.id_pesanan}/payment`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ status_bayar: 'TERBAYAR' }),
+  });
+  assert.equal(confirmRes.status, 200);
+  const confirmData = (await confirmRes.json()).data;
+  assert.equal(confirmData.status_bayar, 'TERBAYAR');
+  assert.ok(confirmData.waktu_bayar);
+  assert.ok(confirmData.estimasi_siap);
+  assert.ok(
+    sentWa.some(
+      (m) => m.number === '6282199998888' && m.text.includes('Pembayaran Diterima')
+    )
+  );
+});
+
+test('3-strike IP auto-block, admin manual block/unblock, and guest anti-spam caps', async (t) => {
+  const db = createFakeDb();
+  const sentWa = [];
+  const uploadDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rf-ipguard-'));
+  const app = createApp(db, {
+    ...TEST_CONFIG,
+    trustProxy: 1,
+    midtransServerKey: '',
+    midtransApiUrl: '',
+    staticQrisUrl: '',
+    waAdminPhone: '6281500009999',
+    uploadDir,
+    waSender: async (msg) => sentWa.push(msg),
+  });
+  const server = app.listen(0);
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  t.after(async () => {
+    server.close();
+    await fs.rm(uploadDir, { recursive: true, force: true });
+  });
+
+  const loginRes = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'ceo', password: 'secret123' }),
+  });
+  const adminToken = (await loginRes.json()).data.token;
+
+  // 1. Checkout validates Indonesian WA number & caps active unpaid orders at 2 per phone
+  const badPhoneCo = await fetch(`${base}/api/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.10' },
+    body: JSON.stringify({
+      nama_penerima: 'Tamu',
+      no_kontak: '12345',
+      metode_terima: 'AMBIL_SENDIRI',
+      metode: 'QRIS',
+      items: [{ slug: 'nila-merah-fresh', jumlah_kg: 1 }],
+    }),
+  });
+  assert.equal(badPhoneCo.status, 422);
+
+  const makeGuestOrder = async (ip, phone) => {
+    const { res: otpRes, otp } = await requestCheckoutOtp(base, sentWa, {
+      nama: 'Tamu',
+      phone,
+      ip,
+    });
+    if (otpRes.status !== 200) return otpRes;
+    return fetch(`${base}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip },
+      body: JSON.stringify({
+        nama_penerima: 'Tamu',
+        no_kontak: phone,
+        otp,
+        metode_terima: 'AMBIL_SENDIRI',
+        metode: 'QRIS',
+        items: [{ slug: 'nila-merah-fresh', jumlah_kg: 1 }],
+      }),
+    });
+  };
+
+  const co1 = await makeGuestOrder('198.51.100.10', '+6282155551111');
+  assert.equal(co1.status, 201);
+  const order1 = (await co1.json()).data;
+
+  // Opening static QRIS multiple times when STATIC_QRIS_URL is empty sends 0 extra WA messages
+  const waBeforeQris = sentWa.length;
+  for (let i = 0; i < 3; i += 1) {
+    const q = await fetch(`${base}/api/payments/${order1.id_pesanan}/qris`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.10' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(q.status, 200);
+  }
+  assert.equal(sentWa.length, waBeforeQris);
+
+  const co2 = await makeGuestOrder('198.51.100.11', '+6282155551111');
+  assert.equal(co2.status, 201);
+  // 3rd unpaid order for same phone rejected (429) even from a different IP
+  const co3 = await makeGuestOrder('198.51.100.12', '+6282155551111');
+  assert.equal(co3.status, 429);
+
+  // 2. Per-phone escalation cap: max 2/24h per phone even across distinct IPs
+  const sendEsc = (ip, phone) =>
+    fetch(`${base}/api/chatbot/escalate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip },
+      body: JSON.stringify({
+        nama: 'Calon Mitra',
+        kontak: phone,
+        ringkasan: 'Tanya kemitraan bioflok',
+        alasan: 'MINTA_DIHUBUNGI',
+      }),
+    });
+  assert.equal((await sendEsc('198.51.100.21', '082177778888')).status, 201);
+  assert.equal((await sendEsc('198.51.100.22', '082177778888')).status, 201);
+  assert.equal((await sendEsc('198.51.100.23', '082177778888')).status, 429);
+
+  // 3. 3 anomalies from same IP (198.51.100.77) auto-block that IP for 24h
+  const badIp = '198.51.100.77';
+  const validPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+    'base64'
+  );
+  // Strike 1: spoofed image (422)
+  assert.equal(
+    (
+      await fetch(`${base}/api/payments/${order1.id_pesanan}/proof`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'image/png',
+          'X-Order-Contact': '082155551111',
+          'X-Forwarded-For': badIp,
+        },
+        body: Buffer.from('fake-file'),
+      })
+    ).status,
+    422
+  );
+  // Strike 2: wrong WA contact (403)
+  assert.equal(
+    (
+      await fetch(`${base}/api/payments/${order1.id_pesanan}/proof`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'image/png',
+          'X-Order-Contact': '089999999999',
+          'X-Forwarded-For': badIp,
+        },
+        body: validPng,
+      })
+    ).status,
+    403
+  );
+  // Strike 3: another spoofed image -> triggers auto-block in ip_terblokir
+  assert.equal(
+    (
+      await fetch(`${base}/api/payments/${order1.id_pesanan}/proof`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'image/png',
+          'X-Order-Contact': '082155551111',
+          'X-Forwarded-For': badIp,
+        },
+        body: Buffer.from('fake-file-2'),
+      })
+    ).status,
+    422
+  );
+
+  // Now 198.51.100.77 is auto-blocked (403 IP_BLOCKED) across ALL public endpoints (catalog, FAQ, tracking, checkout)
+  const blockedCo = await makeGuestOrder(badIp, '+6282166669999');
+  assert.equal(blockedCo.status, 403);
+  assert.equal((await blockedCo.json()).code, 'IP_BLOCKED');
+
+  const blockedCatalog = await fetch(`${base}/api/products`, {
+    headers: { 'X-Forwarded-For': badIp },
+  });
+  assert.equal(blockedCatalog.status, 403);
+  assert.equal((await blockedCatalog.json()).code, 'IP_BLOCKED');
+
+  const blockedFaq = await fetch(`${base}/api/faq`, {
+    headers: { 'X-Forwarded-For': badIp },
+  });
+  assert.equal(blockedFaq.status, 403);
+
+  const blockedTrack = await fetch(`${base}/api/orders/${order1.id_pesanan}`, {
+    headers: { 'X-Forwarded-For': badIp },
+  });
+  assert.equal(blockedTrack.status, 403);
+
+  // Different IP is unaffected
+  const cleanCo = await makeGuestOrder('198.51.100.88', '+6282166669999');
+  assert.equal(cleanCo.status, 201);
+
+  // Place a 2nd order from 198.51.100.10 to verify full per-IP order history (not only the latest)
+  const co1b = await makeGuestOrder('198.51.100.10', '+6282155551199');
+  assert.equal(co1b.status, 201);
+  const order1b = (await co1b.json()).data;
+
+  // 4. Admin lists blocked IPs + recent anomalies + all IPs that ever placed an order
+  const listRes = await fetch(`${base}/api/admin/ip-blocks`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(listRes.status, 200);
+  const listData = (await listRes.json()).data;
+  const autoRow = listData.blocked.find((b) => b.ip === badIp);
+  assert.ok(autoRow);
+  assert.equal(autoRow.sumber, 'OTOMATIS');
+  assert.equal(autoRow.jumlah_anomali, 3);
+  assert.ok(autoRow.berakhir_pada);
+  assert.ok(listData.anomalies.some((a) => a.ip === '198.51.100.12'));
+
+  const orderIp10 = listData.order_ips.find((o) => o.ip === '198.51.100.10');
+  assert.ok(orderIp10);
+  assert.equal(orderIp10.total_pesanan, 2);
+  assert.equal(orderIp10.terblokir, false);
+  assert.equal(orderIp10.riwayat_pesanan.length, 2);
+  assert.ok(orderIp10.riwayat_pesanan.some((r) => r.id_pesanan === order1.id_pesanan));
+  assert.ok(orderIp10.riwayat_pesanan.some((r) => r.id_pesanan === order1b.id_pesanan));
+  assert.ok(orderIp10.produk_dipesan.includes('Ikan Nila Merah Fresh'));
+  assert.ok(listData.order_ips.some((o) => o.ip === '198.51.100.88'));
+
+  // Public order lookup must NOT expose ip_pemesan
+  const pubOrderLookup = await (await fetch(`${base}/api/orders/${order1.id_pesanan}`)).json();
+  assert.equal(pubOrderLookup.data.ip_pemesan, undefined);
+
+  // 5. Admin manually blocks 203.0.113.55 (and rejects invalid IP)
+  const invalidBlock = await fetch(`${base}/api/admin/ip-blocks`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ ip: 'bukan-ip', alasan: 'Tes' }),
+  });
+  assert.equal(invalidBlock.status, 422);
+
+  const manualIp = '203.0.113.55';
+  const manualBlock = await fetch(`${base}/api/admin/ip-blocks`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({
+      ip: manualIp,
+      alasan: 'Spam manual dari admin',
+      durasi_menit: 60,
+    }),
+  });
+  assert.equal(manualBlock.status, 201);
+  assert.equal((await makeGuestOrder(manualIp, '+6282144443333')).status, 403);
+
+  // Admin routes are NEVER blocked even if coming from a blocked IP
+  const adminFromBlockedIp = await fetch(`${base}/api/admin/ip-blocks`, {
+    headers: {
+      Authorization: `Bearer ${adminToken}`,
+      'X-Forwarded-For': manualIp,
+    },
+  });
+  assert.equal(adminFromBlockedIp.status, 200);
+
+  // 6. Admin unblocks badIp -> requests from badIp succeed again
+  const unblockRes = await fetch(`${base}/api/admin/ip-blocks/${encodeURIComponent(badIp)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(unblockRes.status, 200);
+  const afterUnblock = await makeGuestOrder(badIp, '+6282133332222');
+  assert.equal(afterUnblock.status, 201);
+});
+
+test('Guest checkout requires WhatsApp OTP; abandoned OTP and cancelled orders enter admin watchlist', async (t) => {
+  const db = createFakeDb();
+  const sentWa = [];
+  const app = createApp(db, {
+    ...TEST_CONFIG,
+    trustProxy: 1,
+    otpCooldownMs: 0,
+    checkoutOtpTtlMs: 40,
+    waSender: async (msg) => sentWa.push(msg),
+  });
+  const server = app.listen(0);
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  t.after(() => server.close());
+
+  const loginRes = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'ceo', password: 'secret123' }),
+  });
+  const adminToken = (await loginRes.json()).data.token;
+
+  // 1. Guest checkout without OTP is rejected (422)
+  const noOtpRes = await fetch(`${base}/api/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.40' },
+    body: JSON.stringify({
+      nama_penerima: 'Tanpa OTP',
+      no_kontak: '+6282188887777',
+      metode_terima: 'AMBIL_SENDIRI',
+      metode: 'QRIS',
+      items: [{ slug: 'nila-merah-fresh', jumlah_kg: 1 }],
+    }),
+  });
+  assert.equal(noOtpRes.status, 422);
+
+  // 2. Abandoned OTP (never submitted before TTL) enters admin watchlist as OTP_TIDAK_DIVERIFIKASI
+  const abandon1 = await requestCheckoutOtp(base, sentWa, {
+    nama: 'Iseng',
+    phone: '+6282188887777',
+    ip: '198.51.100.41',
+  });
+  assert.equal(abandon1.res.status, 200);
+  assert.ok(abandon1.otp);
+  await new Promise((r) => setTimeout(r, 60));
+
+  const watch1 = await (
+    await fetch(`${base}/api/admin/ip-blocks`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    })
+  ).json();
+  const otpRow = watch1.data.watchlist.find((w) => w.ip === '198.51.100.41');
+  assert.ok(otpRow);
+  assert.equal(otpRow.category, 'OTP_TIDAK_DIVERIFIKASI');
+  assert.equal(otpRow.last_phone, '+6282188887777');
+
+  // 3. Anti-OTP bombing: 2nd unverified OTP succeeds, 3rd attempt to same phone is blocked (429) even from another IP
+  const abandon2 = await requestCheckoutOtp(base, sentWa, {
+    nama: 'Iseng',
+    phone: '+6282188887777',
+    ip: '198.51.100.42',
+  });
+  assert.equal(abandon2.res.status, 200);
+  const abandon3 = await requestCheckoutOtp(base, sentWa, {
+    nama: 'Iseng',
+    phone: '+6282188887777',
+    ip: '198.51.100.43',
+  });
+  assert.equal(abandon3.res.status, 429);
+
+  // 4. Verified guest cancels order before payment -> enters admin watchlist as PESANAN_TIDAK_DIPROSES
+  const appNormal = createApp(db, {
+    ...TEST_CONFIG,
+    trustProxy: 1,
+    otpCooldownMs: 0,
+    checkoutOtpTtlMs: 60_000,
+    waSender: async (msg) => sentWa.push(msg),
+  });
+  const srv2 = appNormal.listen(0);
+  const base2 = `http://127.0.0.1:${srv2.address().port}`;
+  t.after(() => srv2.close());
+
+  const cancelIp = '198.51.100.51';
+  const { otp: validOtp } = await requestCheckoutOtp(base2, sentWa, {
+    nama: 'Batal Bayar',
+    phone: '+6282199991111',
+    ip: cancelIp,
+  });
+  assert.ok(validOtp);
+  const okOrderRes = await fetch(`${base2}/api/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': cancelIp },
+    body: JSON.stringify({
+      nama_penerima: 'Batal Bayar',
+      no_kontak: '+6282199991111',
+      otp: validOtp,
+      metode_terima: 'AMBIL_SENDIRI',
+      metode: 'QRIS',
+      items: [{ slug: 'nila-merah-fresh', jumlah_kg: 1 }],
+    }),
+  });
+  assert.equal(okOrderRes.status, 201);
+  const okOrder = (await okOrderRes.json()).data;
+
+  const cancelOrderRes = await fetch(`${base2}/api/orders/${okOrder.id_pesanan}/cancel`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Forwarded-For': cancelIp,
+      'X-Order-Contact': '+6282199991111',
+    },
+    body: JSON.stringify({}),
+  });
+  assert.equal(cancelOrderRes.status, 200);
+
+  const watch2 = await (
+    await fetch(`${base2}/api/admin/ip-blocks`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    })
+  ).json();
+  const cancelRow = watch2.data.watchlist.find((w) => w.ip === cancelIp);
+  assert.ok(cancelRow);
+  assert.equal(cancelRow.category, 'PESANAN_TIDAK_DIPROSES');
+  assert.equal(cancelRow.pesanan_terakhir, okOrder.id_pesanan);
+});
+
+test('Security fixes 1-6: package min kg, cancel & qris proof guards, WA webhook fail-closed, Midtrans cancelled/amount guards, slug & foto_url validation', async (t) => {
+  const db = createFakeDb();
+  const sentWa = [];
+  const uploadDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rf-sec-'));
+  const app = createApp(db, {
+    ...TEST_CONFIG,
+    trustProxy: 1,
+    otpCooldownMs: 0,
+    midtransApiUrl: '',
+    staticQrisUrl: '/qris-statis.png',
+    waAdminPhone: '6281500009999',
+    evolutionWebhookSecret: 'rahasia-webhook-123',
+    uploadDir,
+    waSender: async (msg) => sentWa.push(msg),
+  });
+  const server = app.listen(0);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    server.close();
+    await fs.rm(uploadDir, { recursive: true, force: true });
+  });
+
+  const loginRes = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'ceo', password: 'secret123' }),
+  });
+  const adminToken = (await loginRes.json()).data.token;
+
+  // 1. Wholesale package cannot be abused with qty < paket.berat_kg (cart & checkout)
+  const badCartPkg = await fetch(`${base}/api/cart`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ slug: 'nila-merah-fresh', id_paket: 1, jumlah_kg: 1 }),
+  });
+  assert.equal(badCartPkg.status, 422);
+
+  const { otp: otpPkg } = await requestCheckoutOtp(base, sentWa, {
+    nama: 'Pembeli',
+    phone: '+6282155550001',
+    ip: '198.51.100.60',
+  });
+  const badCoPkg = await fetch(`${base}/api/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.60' },
+    body: JSON.stringify({
+      nama_penerima: 'Pembeli',
+      no_kontak: '+6282155550001',
+      otp: otpPkg,
+      metode_terima: 'AMBIL_SENDIRI',
+      metode: 'QRIS',
+      items: [{ slug: 'nila-merah-fresh', id_paket: 1, jumlah_kg: 1 }],
+    }),
+  });
+  assert.equal(badCoPkg.status, 422);
+
+  // Valid order (no package abuse) succeeds using the same still-valid OTP
+  const goodCo = await fetch(`${base}/api/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.60' },
+    body: JSON.stringify({
+      nama_penerima: 'Pembeli',
+      no_kontak: '+6282155550001',
+      otp: otpPkg,
+      metode_terima: 'AMBIL_SENDIRI',
+      metode: 'QRIS',
+      items: [{ slug: 'nila-merah-fresh', jumlah_kg: 2 }],
+    }),
+  });
+  assert.equal(goodCo.status, 201);
+  const order = (await goodCo.json()).data;
+
+  // 2. Cancel rejects unauthenticated / wrong-contact caller (403)
+  const badCancel = await fetch(`${base}/api/orders/${order.id_pesanan}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.61' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(badCancel.status, 403);
+
+  // Upload valid proof -> cancel with owner contact (409) AND qris force_new (409) are BOTH blocked
+  const validPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+    'base64'
+  );
+  const upProof = await fetch(`${base}/api/payments/${order.id_pesanan}/proof`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'image/png',
+      'X-Order-Contact': '082155550001',
+      'X-Forwarded-For': '198.51.100.60',
+    },
+    body: validPng,
+  });
+  assert.equal(upProof.status, 200);
+
+  const cancelAfterProof = await fetch(`${base}/api/orders/${order.id_pesanan}/cancel`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Order-Contact': '082155550001',
+      'X-Forwarded-For': '198.51.100.60',
+    },
+    body: JSON.stringify({}),
+  });
+  assert.equal(cancelAfterProof.status, 409);
+
+  // 3. force_new on /qris cannot wipe uploaded proof (409)
+  const wipeProofRes = await fetch(`${base}/api/payments/${order.id_pesanan}/qris`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.62' },
+    body: JSON.stringify({ force_new: true }),
+  });
+  assert.equal(wipeProofRes.status, 409);
+
+  // 4. WA webhook checks ?secret= BEFORE apikey header, rejects wrong secret (401), and fails closed (503) when secret unset without waSender
+  const waOkDespiteApikey = await fetch(
+    `${base}/api/chatbot/whatsapp/webhook?secret=rahasia-webhook-123`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: 'other-evolution-key' },
+      body: JSON.stringify({ event: 'connection.update', data: {} }),
+    }
+  );
+  assert.equal(waOkDespiteApikey.status, 200);
+
+  const waBadSecret = await fetch(
+    `${base}/api/chatbot/whatsapp/webhook?secret=salah`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'connection.update', data: {} }),
+    }
+  );
+  assert.equal(waBadSecret.status, 401);
+
+  const appNoSecret = createApp(db, { ...TEST_CONFIG, evolutionWebhookSecret: '' });
+  const srvNoSecret = appNoSecret.listen(0);
+  t.after(() => srvNoSecret.close());
+  const waFailClosed = await fetch(
+    `http://127.0.0.1:${srvNoSecret.address().port}/api/chatbot/whatsapp/webhook`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'connection.update', data: {} }),
+    }
+  );
+  assert.equal(waFailClosed.status, 503);
+
+  // 5. Midtrans webhook rejects gross_amount mismatch (422) and refuses to mark DIBATALKAN order as TERBAYAR
+  const makeSig = (oid, code, gross) =>
+    crypto
+      .createHash('sha512')
+      .update(`${oid}${code}${gross}${TEST_CONFIG.midtransServerKey}`)
+      .digest('hex');
+
+  const wrongGross = await fetch(`${base}/api/payments/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      order_id: order.id_pesanan,
+      status_code: '200',
+      gross_amount: '1000',
+      transaction_status: 'settlement',
+      signature_key: makeSig(order.id_pesanan, '200', '1000'),
+    }),
+  });
+  assert.equal(wrongGross.status, 422);
+
+  // Create & cancel another order, then send late Midtrans settlement -> does NOT mark TERBAYAR or send paid WA
+  const { otp: otpLate } = await requestCheckoutOtp(base, sentWa, {
+    nama: 'Late Buyer',
+    phone: '+6282155550002',
+    ip: '198.51.100.63',
+  });
+  const lateCo = await fetch(`${base}/api/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.63' },
+    body: JSON.stringify({
+      nama_penerima: 'Late Buyer',
+      no_kontak: '+6282155550002',
+      otp: otpLate,
+      metode_terima: 'AMBIL_SENDIRI',
+      metode: 'QRIS',
+      items: [{ slug: 'nila-merah-fresh', jumlah_kg: 1 }],
+    }),
+  });
+  const lateOrder = (await lateCo.json()).data;
+  assert.equal(
+    (
+      await fetch(`${base}/api/orders/${lateOrder.id_pesanan}/cancel`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Order-Contact': '+6282155550002',
+          'X-Forwarded-For': '198.51.100.63',
+        },
+        body: JSON.stringify({}),
+      })
+    ).status,
+    200
+  );
+
+  const waBeforeLate = sentWa.length;
+  const grossLate = String(lateOrder.total);
+  const lateHook = await fetch(`${base}/api/payments/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      order_id: lateOrder.id_pesanan,
+      status_code: '200',
+      gross_amount: grossLate,
+      transaction_status: 'settlement',
+      transaction_id: 'mid-late-1',
+      signature_key: makeSig(lateOrder.id_pesanan, '200', grossLate),
+    }),
+  });
+  assert.equal(lateHook.status, 200);
+  const lateHookJson = (await lateHook.json()).data;
+  assert.equal(lateHookJson.late_payment_on_cancelled, true);
+  assert.notEqual(lateHookJson.status_bayar, 'TERBAYAR');
+  assert.equal(sentWa.length, waBeforeLate);
+
+  // 6. Product rejects dangerous foto_url (422) and returns 422 (not 500) on duplicate slug
+  const badFoto = await fetch(`${base}/api/admin/products`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({
+      nama: 'Ikan Tes XSS',
+      kategori: 'fresh',
+      varian: 'SEGAR',
+      harga_per_kg: 30000,
+      stok_kg: 10,
+      foto_url: 'javascript:alert(1)',
+      status: 'AKTIF',
+      lama_po_hari: 0,
+    }),
+  });
+  assert.equal(badFoto.status, 422);
+
+  const dupSlug = await fetch(`${base}/api/admin/products`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({
+      nama: 'Ikan Nila Merah Fresh',
+      slug: 'nila-merah-fresh',
+      kategori: 'fresh',
+      varian: 'SEGAR',
+      harga_per_kg: 35000,
+      stok_kg: 10,
+      foto_url: 'https://example.com/nila.jpg',
+      status: 'AKTIF',
+      lama_po_hari: 0,
+    }),
+  });
+  assert.equal(dupSlug.status, 422);
+});
+
+test('Security fixes 7-11: public order PII masking, admin login lockout, security headers, and admin cancel payment sync', async (t) => {
+  const db = createFakeDb();
+  const sentWa = [];
+  const app = createApp(db, {
+    ...TEST_CONFIG,
+    trustProxy: 1,
+    otpCooldownMs: 0,
+    waSender: async (msg) => sentWa.push(msg),
+  });
+  const server = app.listen(0);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => server.close());
+
+  // 1. Security headers present on responses
+  const upRes = await fetch(`${base}/up`);
+  assert.equal(upRes.status, 200);
+  assert.equal(upRes.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(upRes.headers.get('x-frame-options'), 'DENY');
+  assert.equal(upRes.headers.get('referrer-policy'), 'no-referrer');
+
+  // 2. Admin login lockout after 5 failed attempts for same IP+username (429 on 6th)
+  for (let i = 0; i < 5; i += 1) {
+    const fail = await fetch(`${base}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.90' },
+      body: JSON.stringify({ username: 'ceo', password: 'wrong-password' }),
+    });
+    assert.equal(fail.status, 401);
+  }
+  const locked = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.90' },
+    body: JSON.stringify({ username: 'ceo', password: 'secret123' }),
+  });
+  assert.equal(locked.status, 429);
+
+  // Admin from another IP logs in normally
+  const loginRes = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.91' },
+    body: JSON.stringify({ username: 'ceo', password: 'secret123' }),
+  });
+  assert.equal(loginRes.status, 200);
+  const adminToken = (await loginRes.json()).data.token;
+
+  // 3. Public GET /api/orders/:id masks phone & hides lat/lng for non-owner, shows full for owner contact
+  const { otp } = await requestCheckoutOtp(base, sentWa, {
+    nama: 'Budi Privasi',
+    phone: '+6282199994444',
+    ip: '198.51.100.92',
+  });
+  const coRes = await fetch(`${base}/api/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.92' },
+    body: JSON.stringify({
+      nama_penerima: 'Budi Privasi',
+      no_kontak: '+6282199994444',
+      otp,
+      metode_terima: 'DIANTAR',
+      alamat_lengkap: 'Jl. Melawai 10',
+      kota_kabupaten: 'Jakarta Selatan',
+      kode_pos: '12160',
+      latitude: -6.2442,
+      longitude: 106.8006,
+      metode: 'QRIS',
+      items: [{ slug: 'nila-merah-fresh', jumlah_kg: 1 }],
+    }),
+  });
+  assert.equal(coRes.status, 201);
+  const order = (await coRes.json()).data;
+
+  const anonLookup = await (
+    await fetch(`${base}/api/orders/${order.id_pesanan}`, {
+      headers: { 'X-Forwarded-For': '198.51.100.93' },
+    })
+  ).json();
+  assert.equal(anonLookup.data.no_kontak, '+62821****444');
+  assert.equal(anonLookup.data.alamat.latitude, undefined);
+  assert.equal(anonLookup.data.alamat.longitude, undefined);
+  assert.equal(anonLookup.data.alamat.kota_kabupaten, 'Jakarta Selatan');
+
+  const ownerLookup = await (
+    await fetch(`${base}/api/orders/${order.id_pesanan}`, {
+      headers: {
+        'X-Forwarded-For': '198.51.100.92',
+        'X-Order-Contact': '082199994444',
+      },
+    })
+  ).json();
+  assert.equal(ownerLookup.data.no_kontak, '+6282199994444');
+  assert.equal(ownerLookup.data.alamat.latitude, -6.2442);
+
+  // 4. Admin confirming payment then cancelling paid order syncs pembayaran.status_bayar to DIKEMBALIKAN
+  const confirmPay = await fetch(`${base}/api/admin/orders/${order.id_pesanan}/payment`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ status_bayar: 'TERBAYAR' }),
+  });
+  assert.equal(confirmPay.status, 200);
+
+  const adminCancelPaid = await fetch(`${base}/api/admin/orders/${order.id_pesanan}/status`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ status_baru: 'DIBATALKAN', catatan: 'Stok rusak, refund ke pembeli' }),
+  });
+  assert.equal(adminCancelPaid.status, 200);
+  const cancelledData = (await adminCancelPaid.json()).data;
+  assert.equal(cancelledData.status_pesanan, 'DIBATALKAN');
+  assert.equal(cancelledData.status_bayar, 'DIKEMBALIKAN');
+
+  // 5. Expired Midtrans order (bukti_ref = transactionId, NOT uploaded proof) MUST expire & restore stock
+  const stockBeforeMid = Number(db.state.produk[0].stok_kg);
+  const { otp: otpMid } = await requestCheckoutOtp(base, sentWa, {
+    nama: 'Midtrans Expire',
+    phone: '+6282199995555',
+    ip: '198.51.100.94',
+  });
+  const midCo = await fetch(`${base}/api/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.94' },
+    body: JSON.stringify({
+      nama_penerima: 'Midtrans Expire',
+      no_kontak: '+6282199995555',
+      otp: otpMid,
+      metode_terima: 'AMBIL_SENDIRI',
+      metode: 'QRIS',
+      items: [{ slug: 'nila-merah-fresh', jumlah_kg: 3 }],
+    }),
+  });
+  const midOrder = (await midCo.json()).data;
+  const midPay = db.state.pembayaran.find((p) => p.id_pesanan === midOrder.id_pesanan);
+  midPay.bukti_ref = 'midtrans-tx-uuid-123';
+  midPay.kedaluwarsa_pada = new Date(Date.now() - 60_000).toISOString();
+  assert.equal(await releaseExpiredOrders(db), 1);
+  assert.equal(Number(db.state.produk[0].stok_kg), stockBeforeMid);
+
+  // 6. Rate limiter protects /api/ongkir/hitung (30/min) and /api/cart (40/min)
+  for (let i = 0; i < 30; i += 1) {
+    const r = await fetch(`${base}/api/ongkir/hitung`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.95' },
+      body: JSON.stringify({ metode_terima: 'AMBIL_SENDIRI', berat_kg: 2 }),
+    });
+    assert.equal(r.status, 200);
+  }
+  const ongkir429 = await fetch(`${base}/api/ongkir/hitung`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.95' },
+    body: JSON.stringify({ metode_terima: 'AMBIL_SENDIRI', berat_kg: 2 }),
+  });
+  assert.equal(ongkir429.status, 429);
+
+  for (let i = 0; i < 40; i += 1) {
+    const r = await fetch(`${base}/api/cart`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.96' },
+      body: JSON.stringify({ slug: 'nila-merah-fresh', jumlah_kg: 1 }),
+    });
+    assert.equal(r.status, 200);
+  }
+  const cart429 = await fetch(`${base}/api/cart`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.96' },
+    body: JSON.stringify({ slug: 'nila-merah-fresh', jumlah_kg: 1 }),
+  });
+  assert.equal(cart429.status, 429);
+
+  // 7. SQL filter before LIMIT on /api/admin/orders finds matching order even with limit=1
+  const searchOrders = await (
+    await fetch(`${base}/api/admin/orders?q=Budi%20Privasi&limit=1`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    })
+  ).json();
+  assert.equal(searchOrders.data.length, 1);
+  assert.equal(searchOrders.data[0].id_pesanan, order.id_pesanan);
+
+  // 8. Customer login lockout after 5 failed attempts for same IP+email (429 on 6th)
+  for (let i = 0; i < 5; i += 1) {
+    const failCust = await fetch(`${base}/api/customer/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.97' },
+      body: JSON.stringify({ email: 'nobody@example.com', password: 'wrong' }),
+    });
+    assert.equal(failCust.status, 401);
+  }
+  const lockedCust = await fetch(`${base}/api/customer/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.97' },
+    body: JSON.stringify({ email: 'nobody@example.com', password: 'wrong' }),
+  });
+  assert.equal(lockedCust.status, 429);
+
+  // 9. Blocked IP cannot access Swagger /api/docs.json (403 IP_BLOCKED)
+  await fetch(`${base}/api/admin/ip-blocks`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ ip: '198.51.100.98', alasan: 'Tes blokir docs', durasi_menit: 60 }),
+  });
+  const blockedDocs = await fetch(`${base}/api/docs.json`, {
+    headers: { 'X-Forwarded-For': '198.51.100.98' },
+  });
+  assert.equal(blockedDocs.status, 403);
+  assert.equal((await blockedDocs.json()).code, 'IP_BLOCKED');
+});
+
+test('Forensic fixes 1-3: int/bigint overflow guards, concurrent OTP race lock, shipping pre-tx, and upper bounds', async (t) => {
+  const baseDb = createFakeDb();
+  let txCount = 0;
+  let txDelayMs = 0;
+  const db = {
+    state: baseDb.state,
+    query: baseDb.query,
+    withTransaction: async (fn) => {
+      txCount += 1;
+      if (txDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, txDelayMs));
+      }
+      return baseDb.withTransaction(fn);
+    },
+  };
+  const sentWa = [];
+  const app = createApp(db, {
+    ...TEST_CONFIG,
+    trustProxy: 1,
+    otpCooldownMs: 0,
+    waSender: async (msg) => sentWa.push(msg),
+  });
+  const server = app.listen(0);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => server.close());
+
+  const loginRes = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'ceo', password: 'secret123' }),
+  });
+  assert.equal(loginRes.status, 200);
+  const adminToken = (await loginRes.json()).data.token;
+
+  // 1. >64-bit Bearer token ID does not trigger 500 on authAdmin or optionalCustomer routes
+  const bigBearer = 'Bearer 999999999999999999999999999|secret';
+  const authOverflow = await fetch(`${base}/api/user`, {
+    headers: { Authorization: bigBearer },
+  });
+  assert.equal(authOverflow.status, 401);
+
+  const optCustOverflow = await fetch(`${base}/api/products`, {
+    headers: { Authorization: bigBearer },
+  });
+  assert.equal(optCustOverflow.status, 200);
+
+  // >32-bit int4 ID params return 404 (not 500)
+  for (const [method, url, headers] of [
+    ['GET', '/api/products/99999999999999', {}],
+    ['PUT', '/api/admin/products/99999999999999', { Authorization: `Bearer ${adminToken}` }],
+    ['DELETE', '/api/admin/products/99999999999999', { Authorization: `Bearer ${adminToken}` }],
+    ['DELETE', '/api/cart/99999999999999', {}],
+    ['PUT', '/api/admin/faq/99999999999999', { Authorization: `Bearer ${adminToken}` }],
+    ['PUT', '/api/admin/alerts/99999999999999/follow-up', { Authorization: `Bearer ${adminToken}` }],
+  ]) {
+    const r = await fetch(`${base}${url}`, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...headers },
+      ...(method === 'PUT' ? { body: JSON.stringify({}) } : {}),
+    });
+    assert.equal(r.status, 404, `Expected 404 for ${method} ${url}, got ${r.status}`);
+  }
+
+  // 2. Concurrent guest checkout with 1 OTP: only 1 succeeds (201), parallel call gets 409
+  const { otp: raceOtp } = await requestCheckoutOtp(base, sentWa, {
+    nama: 'Race Buyer',
+    phone: '+6282177770001',
+    ip: '198.51.100.110',
+  });
+  assert.ok(raceOtp);
+
+  // Out-of-Jabodetabek is rejected BEFORE db.withTransaction and releases inFlight lock
+  txCount = 0;
+  const outOfZone = await fetch(`${base}/api/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.110' },
+    body: JSON.stringify({
+      nama_penerima: 'Race Buyer',
+      no_kontak: '+6282177770001',
+      otp: raceOtp,
+      metode_terima: 'DIANTAR',
+      alamat_lengkap: 'Jl. Braga 1',
+      kota_kabupaten: 'Bandung',
+      kode_pos: '40111',
+      latitude: -6.9175,
+      longitude: 107.6191,
+      metode: 'QRIS',
+      items: [{ slug: 'nila-merah-fresh', jumlah_kg: 1 }],
+    }),
+  });
+  assert.equal(outOfZone.status, 422);
+  assert.equal(txCount, 0);
+
+  // Now fire 2 parallel checkouts with the same still-valid OTP while transaction takes 40ms
+  txDelayMs = 40;
+  const racePayload = JSON.stringify({
+    nama_penerima: 'Race Buyer',
+    no_kontak: '+6282177770001',
+    otp: raceOtp,
+    metode_terima: 'AMBIL_SENDIRI',
+    metode: 'QRIS',
+    items: [{ slug: 'nila-merah-fresh', jumlah_kg: 1 }],
+  });
+  const [r1, r2] = await Promise.all([
+    fetch(`${base}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.110' },
+      body: racePayload,
+    }),
+    fetch(`${base}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.110' },
+      body: racePayload,
+    }),
+  ]);
+  txDelayMs = 0;
+  const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+  assert.deepEqual(statuses, [201, 409]);
+  assert.equal(db.state.pesanan.length, 1);
+
+  // 3. Upper bounds reject oversized items array, huge quantities, and huge product numbers (422)
+  const tooManyItems = Array.from({ length: 51 }, () => ({
+    slug: 'nila-merah-fresh',
+    jumlah_kg: 1,
+  }));
+  const resTooMany = await fetch(`${base}/api/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.111' },
+    body: JSON.stringify({
+      nama_penerima: 'Spam Item',
+      no_kontak: '+6282177770002',
+      otp: '123456',
+      metode_terima: 'AMBIL_SENDIRI',
+      metode: 'QRIS',
+      items: tooManyItems,
+    }),
+  });
+  assert.equal(resTooMany.status, 422);
+
+  const resHugeQtyCo = await fetch(`${base}/api/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.111' },
+    body: JSON.stringify({
+      nama_penerima: 'Huge Qty',
+      no_kontak: '+6282177770002',
+      otp: '123456',
+      metode_terima: 'AMBIL_SENDIRI',
+      metode: 'QRIS',
+      items: [{ slug: 'nila-merah-fresh', jumlah_kg: 100000 }],
+    }),
+  });
+  assert.equal(resHugeQtyCo.status, 422);
+
+  const resHugeQtyCart = await fetch(`${base}/api/cart`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.111' },
+    body: JSON.stringify({ slug: 'nila-merah-fresh', jumlah_kg: 100000 }),
+  });
+  assert.equal(resHugeQtyCart.status, 422);
+
+  const resHugePrice = await fetch(`${base}/api/admin/products`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({
+      nama: 'Ikan Sultan',
+      kategori: 'fresh',
+      varian: 'SEGAR',
+      harga_per_kg: 999999999999,
+      stok_kg: 10,
+      status: 'AKTIF',
+      lama_po_hari: 0,
+    }),
+  });
+  assert.equal(resHugePrice.status, 422);
+
+  // 4. Product archive & restore flow
+  // 4a. Cannot archive SEGAR product while active MARINASI depends on it (422)
+  const archParentBlocked = await fetch(`${base}/api/admin/products/1`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ status: 'DIARSIPKAN' }),
+  });
+  assert.equal(archParentBlocked.status, 422);
+
+  // 4b. Product with order history (id 1) is archived on DELETE once its MARINASI child is archived
+  const archChild = await fetch(`${base}/api/admin/products/2`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ status: 'DIARSIPKAN' }),
+  });
+  assert.equal(archChild.status, 200);
+  assert.equal((await archChild.json()).data.status, 'DIARSIPKAN');
+
+  const delParentWithHistory = await fetch(`${base}/api/admin/products/1`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(delParentWithHistory.status, 200);
+  const delParentJson = await delParentWithHistory.json();
+  assert.equal(delParentJson.deleted, false);
+  assert.equal(delParentJson.archived, true);
+  assert.equal(delParentJson.data.status, 'DIARSIPKAN');
+
+  // Public catalog hides archived products
+  const pubAfterArch = await (await fetch(`${base}/api/products`)).json();
+  assert.equal(pubAfterArch.data.length, 0);
+
+  // Cannot restore MARINASI while source SEGAR is still archived (422)
+  const restoreChildBlocked = await fetch(`${base}/api/admin/products/2`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ status: 'AKTIF' }),
+  });
+  assert.equal(restoreChildBlocked.status, 422);
+
+  // Restore SEGAR then MARINASI -> both visible again
+  assert.equal(
+    (
+      await fetch(`${base}/api/admin/products/1`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ status: 'AKTIF' }),
+      })
+    ).status,
+    200
+  );
+  assert.equal(
+    (
+      await fetch(`${base}/api/admin/products/2`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ status: 'AKTIF' }),
+      })
+    ).status,
+    200
+  );
+  const pubAfterRestore = await (await fetch(`${base}/api/products`)).json();
+  assert.equal(pubAfterRestore.data.length, 2);
+
+  // 4c. Standalone product with NO order history is permanently deleted
+  const createTemp = await fetch(`${base}/api/admin/products`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({
+      nama: 'Ikan Sementara',
+      kategori: 'lainnya',
+      varian: 'SEGAR',
+      harga_per_kg: 25000,
+      stok_kg: 5,
+      status: 'AKTIF',
+      lama_po_hari: 0,
+    }),
+  });
+  assert.equal(createTemp.status, 201);
+  const tempId = (await createTemp.json()).data.id_produk;
+  const delTemp = await fetch(`${base}/api/admin/products/${tempId}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(delTemp.status, 200);
+  assert.equal((await delTemp.json()).deleted, true);
+  assert.equal(db.state.produk.some((p) => p.id_produk === tempId), false);
+
+  // 5. Security review fixes 1-5:
+  // 5a. Web chatbot IDOR: stranger cannot hijack or overwrite another user's id_percakapan
+  const victimMsg = await (
+    await fetch(`${base}/api/chatbot/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.120' },
+      body: JSON.stringify({ session_id: 'victim-session-1', isi: 'halo tanya harga' }),
+    })
+  ).json();
+  const victimConvId = victimMsg.data.id_percakapan;
+
+  const attackerEsc = await fetch(`${base}/api/chatbot/escalate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.121' },
+    body: JSON.stringify({
+      id_percakapan: victimConvId,
+      session_id: 'attacker-session-9',
+      nama: 'Penyerang',
+      kontak: '081299990001',
+      ringkasan: 'Menimpa percakapan korban',
+    }),
+  });
+  assert.equal(attackerEsc.status, 201);
+  const attackerEscData = (await attackerEsc.json()).data;
+  assert.notEqual(attackerEscData.id_percakapan, victimConvId);
+  const victimConv = db.state.percakapan.find((c) => c.id_percakapan === victimConvId);
+  assert.notEqual(victimConv.nama_calon_mitra, 'Penyerang');
+
+  // 5b. Midtrans webhook with 128-char multi-byte UTF-8 signature_key returns 401 (never crashes 500)
+  const utf8SigHook = await fetch(`${base}/api/payments/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      order_id: 'RF-TEST-UTF8',
+      status_code: '200',
+      gross_amount: '35000',
+      transaction_status: 'settlement',
+      signature_key: 'é'.repeat(128),
+    }),
+  });
+  assert.equal(utf8SigHook.status, 401);
+
+  // 5c. Password > 72 characters rejected cleanly with 422 on admin login & customer register/login
+  const hugePass = 'a'.repeat(73);
+  assert.equal(
+    (
+      await fetch(`${base}/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.122' },
+        body: JSON.stringify({ username: 'ceo', password: hugePass }),
+      })
+    ).status,
+    422
+  );
+  assert.equal(
+    (
+      await fetch(`${base}/api/customer/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.122' },
+        body: JSON.stringify({ email: 'test@example.com', password: hugePass }),
+      })
+    ).status,
+    422
+  );
+  assert.equal(
+    (
+      await fetch(`${base}/api/customer/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.122' },
+        body: JSON.stringify({
+          nama: 'Panjang',
+          email: 'panjang@example.com',
+          no_whatsapp: '081234567890',
+          password: hugePass,
+          otp: '123456',
+        }),
+      })
+    ).status,
+    422
+  );
+
+  // 5d. Duplicate email check on /customer/register happens before consuming OTP & catches 23505 -> 422
+  const dupPayload = {
+    nama: 'Dup User',
+    email: 'dup@example.com',
+    no_whatsapp: '+6281277776666',
+    password: 'password123',
+  };
+  assert.equal(
+    (
+      await fetch(`${base}/api/customer/register/otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.123' },
+        body: JSON.stringify(dupPayload),
+      })
+    ).status,
+    200
+  );
+  const dupOtp = sentWa
+    .slice()
+    .reverse()
+    .find((m) => m.number === '6281277776666')
+    .text.match(/\*(\d{6})\*/)[1];
+  // Simulate email already registered in the meantime
+  db.state.pelanggan.push({
+    id_pelanggan: 999,
+    nama: 'Existing',
+    email: 'dup@example.com',
+    no_whatsapp: '+6281200000000',
+    password_hash: 'x',
+    terakhir_aktif_pada: new Date().toISOString(),
+  });
+  const dupReg = await fetch(`${base}/api/customer/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.123' },
+    body: JSON.stringify({ ...dupPayload, otp: dupOtp }),
+  });
+  assert.equal(dupReg.status, 422);
+
+  // 6. Security review fixes 6-8:
+  // 6a. POST /api/chatbot/message rejects isi > 1000 chars (422)
+  const hugeChat = await fetch(`${base}/api/chatbot/message`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.124' },
+    body: JSON.stringify({ isi: 'x'.repeat(1001) }),
+  });
+  assert.equal(hugeChat.status, 422);
+
+  // 6b. PUT /api/admin/orders/:id/payment rejects duplicate GAGAL (409) without duplicate WA
+  const existingOrderId = db.state.pesanan[0].id_pesanan;
+  const firstReject = await fetch(`${base}/api/admin/orders/${existingOrderId}/payment`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ status_bayar: 'GAGAL', catatan: 'Tolak pertama' }),
+  });
+  assert.equal(firstReject.status, 200);
+  const waAfterFirstReject = sentWa.length;
+  const secondReject = await fetch(`${base}/api/admin/orders/${existingOrderId}/payment`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ status_bayar: 'GAGAL', catatan: 'Tolak ganda' }),
+  });
+  assert.equal(secondReject.status, 409);
+  assert.equal(sentWa.length, waAfterFirstReject);
+
+  // 6c. GET /api/payments/:id/status rate limited at 40/min per IP (429 on 41st)
+  for (let i = 0; i < 40; i += 1) {
+    const r = await fetch(`${base}/api/payments/${existingOrderId}/status`, {
+      headers: { 'X-Forwarded-For': '198.51.100.125' },
+    });
+    assert.equal(r.status, 200);
+  }
+  const status429 = await fetch(`${base}/api/payments/${existingOrderId}/status`, {
+    headers: { 'X-Forwarded-For': '198.51.100.125' },
+  });
+  assert.equal(status429.status, 429);
+
+  // 7. Final audit fixes 1-4:
+  // 7a. Rejected (GAGAL) payment keeps grace window until kedaluwarsa_pada, then auto-cancels & restores stock
+  const rejectedPay = db.state.pembayaran.find((p) => p.id_pesanan === existingOrderId);
+  assert.equal(rejectedPay.status_bayar, 'GAGAL');
+  assert.equal(await releaseExpiredOrders(db), 0); // Still inside grace period
+  const stockBeforeGagalExpire = Number(db.state.produk[0].stok_kg);
+  rejectedPay.kedaluwarsa_pada = new Date(Date.now() - 60_000).toISOString();
+  assert.equal(await releaseExpiredOrders(db), 1);
+  assert.equal(Number(db.state.produk[0].stok_kg), stockBeforeGagalExpire + 1);
+  assert.equal(
+    db.state.pesanan.find((o) => o.id_pesanan === existingOrderId).status_pesanan,
+    'DIBATALKAN'
+  );
+
+  // 7b. OTP 429 distinguishes 5m cooldown (otp_active: true) vs 24h abandon ban (otp_active: false)
+  const appCd = createApp(db, {
+    ...TEST_CONFIG,
+    trustProxy: 1,
+    otpCooldownMs: 300_000,
+    waSender: async (msg) => sentWa.push(msg),
+  });
+  const srvCd = appCd.listen(0);
+  const baseCd = `http://127.0.0.1:${srvCd.address().port}`;
+  t.after(() => srvCd.close());
+
+  assert.equal(
+    (
+      await fetch(`${baseCd}/api/checkout/otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.130' },
+        body: JSON.stringify({ nama_penerima: 'Cooldown', no_kontak: '+6282188881111' }),
+      })
+    ).status,
+    200
+  );
+  const cdRes = await fetch(`${baseCd}/api/checkout/otp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.130' },
+    body: JSON.stringify({ nama_penerima: 'Cooldown', no_kontak: '+6282188881111' }),
+  });
+  assert.equal(cdRes.status, 429);
+  assert.equal((await cdRes.json()).data.otp_active, true);
+
+  // 24h abandon ban (on app with otpCooldownMs: 0) returns otp_active: false
+  for (let i = 0; i < 2; i += 1) {
+    assert.equal(
+      (
+        await fetch(`${base}/api/checkout/otp`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.131' },
+          body: JSON.stringify({ nama_penerima: 'Ban24', no_kontak: '+6282188882222' }),
+        })
+      ).status,
+      200
+    );
+  }
+  const ban24Res = await fetch(`${base}/api/checkout/otp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.131' },
+    body: JSON.stringify({ nama_penerima: 'Ban24', no_kontak: '+6282188882222' }),
+  });
+  assert.equal(ban24Res.status, 429);
+  assert.equal((await ban24Res.json()).data.otp_active, false);
+
+  // 7c. GET /api/admin/orders?status_bayar=GAGAL&limit=1 filters in SQL before LIMIT
+  const paidOrderId = 'RF-NEWEST-PAID';
+  db.state.pesanan.push({
+    id_pesanan: paidOrderId,
+    id_pelanggan: null,
+    tanggal: new Date(Date.now() + 60_000).toISOString(),
+    nama_penerima: 'Terbaru Lunas',
+    no_kontak: '+6282188883333',
+    catatan: null,
+    metode_terima: 'AMBIL_SENDIRI',
+    jarak_km: 0,
+    biaya_ongkir: 0,
+    total: 35000,
+    status_pesanan: 'BARU',
+    is_preorder: false,
+    estimasi_siap: null,
+  });
+  db.state.pembayaran.push({
+    id_pembayaran: 9999,
+    id_pesanan: paidOrderId,
+    metode: 'QRIS',
+    jumlah: 35000,
+    status_bayar: 'TERBAYAR',
+    qris_url: null,
+    kedaluwarsa_pada: null,
+    waktu_bayar: new Date().toISOString(),
+    bukti_ref: null,
+  });
+  const filterGagal = await (
+    await fetch(`${base}/api/admin/orders?status_bayar=GAGAL&limit=1`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    })
+  ).json();
+  assert.equal(filterGagal.data.length, 1);
+  assert.equal(filterGagal.data[0].id_pesanan, existingOrderId);
 });

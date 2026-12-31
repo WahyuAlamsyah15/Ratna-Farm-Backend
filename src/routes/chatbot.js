@@ -14,10 +14,14 @@ import {
   normalizeWaNumber,
   sendWhatsAppText,
 } from '../domain/whatsapp.js';
-import { createRateLimiter } from '../middleware/rateLimit.js';
+import {
+  createKeyRateLimiter,
+  createRateLimiter,
+} from '../middleware/rateLimit.js';
 import {
   addError,
   isBlank,
+  isPgInt4,
   normalizeInput,
   throwIfErrors,
 } from '../validate.js';
@@ -47,6 +51,12 @@ const WA_MENU_TEXT = [
   '',
   '_Ketik *selesai* kapan saja untuk mengakhiri sesi bot._',
 ].join('\n');
+
+function timingSafeEqualSecret(a, b) {
+  const left = crypto.createHash('sha256').update(String(a || '')).digest();
+  const right = crypto.createHash('sha256').update(String(b || '')).digest();
+  return crypto.timingSafeEqual(left, right);
+}
 
 function wordMatch(text, keyword) {
   if (!keyword) return false;
@@ -118,7 +128,9 @@ function parseIncomingWhatsApp(body) {
       return { ignored: true, reason: 'group_or_status' };
     }
 
-    const altJid = String(key.remoteJidAlt || key.senderPn || '');
+    const altJid = String(
+      key.remoteJidAlt || key.senderPn || key.participantAlt || msgData.participant || ''
+    );
     const phoneJid =
       rawJid.endsWith('@lid') && altJid && !altJid.endsWith('@lid') ? altJid : rawJid;
 
@@ -161,6 +173,8 @@ function parseIncomingWhatsApp(body) {
       ignored: false,
       from: isLidOnly ? phoneJid : `+${digits}`,
       replyTo: isLidOnly ? phoneJid : `+${digits}`,
+      rawJid,
+      altJid,
       name: normalizeInput(msgData.pushName) || `WhatsApp ${isLidOnly ? phoneJid : `+${digits}`}`,
       text,
     };
@@ -264,7 +278,7 @@ async function buildMenuReply(db, menuNo) {
     case 6:
       return (
         '🌊 *Tentang Sistem Bioflok:*\n' +
-        'Ikan nila Ratna Farm dibudidayakan di 7 kolam bioflok terpal bundar tanpa lumpur dengan aerasi 24 jam & probiotik alami, sehingga daging padat, manis, dan bebas bau tanah.'
+        'Ikan nila Ratna Farm dibudidayakan di 10 kolam bioflok terpal bundar tanpa lumpur dengan aerasi 24 jam & probiotik alami, sehingga daging padat, manis, dan bebas bau tanah.'
       );
     default:
       return null;
@@ -279,10 +293,27 @@ export function createChatbotRouter(
 ) {
   const router = Router();
   const withOptCustomer = optionalCustomer || ((_req, _res, next) => next());
-  const messageLimiter = createRateLimiter({ windowMs: 60_000, max: 20 });
-  const escalateLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 5 });
-  const { waVerifyToken = '', waAdminPhone = '', evolutionWebhookSecret = '', timezone = 'Asia/Jakarta' } =
-    options;
+  const {
+    waVerifyToken = '',
+    waAdminPhone = '',
+    evolutionWebhookSecret = '',
+    timezone = 'Asia/Jakarta',
+    ipGuard = null,
+  } = options;
+  const messageLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 20,
+    onLimit: (req) => ipGuard?.recordAnomaly(req, 'Rate limit chatbot website terlampaui'),
+  });
+  const escalateLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 5,
+    onLimit: (req) => ipGuard?.recordAnomaly(req, 'Rate limit eskalasi kemitraan terlampaui'),
+  });
+  const escalatePhoneLimiter = createKeyRateLimiter({
+    windowMs: 24 * 60 * 60 * 1000,
+    max: 2,
+  });
   // shortcut: in-memory per-sender WA rate limiter & unmatched streak counter, upgrade to Redis if running >1 container
   const waSenderHits = new Map();
   const unmatchedStreaks = new Map();
@@ -308,10 +339,28 @@ export function createChatbotRouter(
     return 'drop';
   }
 
-  async function hasRecentWebsiteEscalation(senderDigits) {
-    const candidates = senderDigits.startsWith('62')
-      ? [senderDigits, `0${senderDigits.slice(2)}`]
+  function phoneDigitCandidates(senderDigits) {
+    if (!senderDigits) return [];
+    return senderDigits.startsWith('62')
+      ? [senderDigits, `0${senderDigits.slice(2)}`, senderDigits.slice(2)]
       : [senderDigits];
+  }
+
+  async function isPhoneRegisteredInDb(senderDigits) {
+    const candidates = phoneDigitCandidates(senderDigits);
+    if (candidates.length === 0) return false;
+    const { rows } = await db.query(
+      `SELECT 1 FROM pesanan
+       WHERE REGEXP_REPLACE(no_kontak, '[^0-9]', '', 'g') = ANY($1::text[])
+       LIMIT 1`,
+      [candidates]
+    );
+    return rows.length > 0;
+  }
+
+  async function hasRecentWebsiteEscalation(senderDigits) {
+    const candidates = phoneDigitCandidates(senderDigits);
+    if (candidates.length === 0) return false;
     const { rows } = await db.query(
       `SELECT 1 FROM percakapan
        WHERE kanal = 'WEBSITE'
@@ -353,8 +402,8 @@ export function createChatbotRouter(
       (req.customer ? `pelanggan-${req.customer.id_pelanggan}` : crypto.randomUUID());
 
     const errors = {};
-    if (isBlank(isi) || typeof isi !== 'string') {
-      addError(errors, 'isi', 'Pesan wajib diisi.');
+    if (isBlank(isi) || typeof isi !== 'string' || isi.length > 1000) {
+      addError(errors, 'isi', 'Pesan wajib diisi (maks 1000 karakter).');
     }
     throwIfErrors(errors);
 
@@ -366,12 +415,19 @@ export function createChatbotRouter(
     );
     const matched = matchFaqEntry(faqRes.rows, isi);
 
+    const idPengirimClean = String(idPengirim).slice(0, 100);
+    const customerId = req.customer?.id_pelanggan ?? null;
+
     const convId = await db.withTransaction(async (client) => {
-      let currentId = rawConvId && /^\d+$/.test(String(rawConvId)) ? Number(rawConvId) : null;
+      let currentId = rawConvId && isPgInt4(rawConvId) ? Number(rawConvId) : null;
       if (currentId) {
         const check = await client.query(
-          'SELECT id_percakapan FROM percakapan WHERE id_percakapan = $1 LIMIT 1',
-          [currentId]
+          `SELECT id_percakapan FROM percakapan
+           WHERE id_percakapan = $1
+             AND kanal = 'WEBSITE'
+             AND (id_pengirim = $2 OR ($3::int IS NOT NULL AND id_pelanggan = $3))
+           LIMIT 1`,
+          [currentId, idPengirimClean, customerId]
         );
         if (!check.rows[0]) currentId = null;
       }
@@ -383,9 +439,9 @@ export function createChatbotRouter(
            VALUES ($1, $2, $3, $4, $5, NOW(), 'AKTIF')
            RETURNING id_percakapan`,
           [
-            req.customer?.id_pelanggan ?? null,
+            customerId,
             kanal,
-            idPengirim.slice(0, 100),
+            idPengirimClean,
             req.customer?.nama ?? 'Pengunjung Website',
             req.customer?.no_whatsapp ?? '-',
           ]
@@ -465,21 +521,38 @@ export function createChatbotRouter(
     ) {
       addError(errors, 'kontak', 'Nomor WhatsApp Indonesia tidak valid (contoh: 081234567890).');
     }
-    if (isBlank(ringkasan) || typeof ringkasan !== 'string') {
-      addError(errors, 'ringkasan', 'Ringkasan pertanyaan wajib diisi.');
+    if (isBlank(ringkasan) || typeof ringkasan !== 'string' || ringkasan.length > 1000) {
+      addError(errors, 'ringkasan', 'Ringkasan pertanyaan wajib diisi (maks 1000 karakter).');
     }
     throwIfErrors(errors);
 
+    const phoneLimit = escalatePhoneLimiter.check(normalizedWa);
+    if (!phoneLimit.allowed) {
+      await ipGuard?.recordAnomaly(req, 'Batas harian eskalasi per nomor WA terlampaui');
+      res.setHeader('Retry-After', String(phoneLimit.retryAfter));
+      return res.status(429).json({
+        success: false,
+        message:
+          'Nomor WhatsApp ini sudah mencapai batas pengajuan hari ini. Admin akan segera menghubungi Anda atau coba lagi besok.',
+        retry_after_seconds: phoneLimit.retryAfter,
+      });
+    }
+
+    const idPengirimClean = String(idPengirim).slice(0, 100);
+    const customerId = req.customer?.id_pelanggan ?? null;
+
     const saved = await db.withTransaction(async (client) => {
-      let convId = rawConvId && /^\d+$/.test(String(rawConvId)) ? Number(rawConvId) : null;
+      let convId = rawConvId && isPgInt4(rawConvId) ? Number(rawConvId) : null;
       if (convId) {
         const upd = await client.query(
           `UPDATE percakapan
            SET nama_calon_mitra = $1, kontak = $2, status = 'DITERUSKAN',
                id_pelanggan = COALESCE(id_pelanggan, $3), diperbarui_pada = NOW()
            WHERE id_percakapan = $4
+             AND kanal = 'WEBSITE'
+             AND (id_pengirim = $5 OR ($3::int IS NOT NULL AND id_pelanggan = $3))
            RETURNING id_percakapan`,
-          [nama, kontak, req.customer?.id_pelanggan ?? null, convId]
+          [nama, kontak, customerId, convId, idPengirimClean]
         );
         if (!upd.rows[0]) convId = null;
       }
@@ -490,7 +563,7 @@ export function createChatbotRouter(
              (id_pelanggan, kanal, id_pengirim, nama_calon_mitra, kontak, waktu_mulai, status)
            VALUES ($1, $2, $3, $4, $5, NOW(), 'DITERUSKAN')
            RETURNING id_percakapan`,
-          [req.customer?.id_pelanggan ?? null, kanal, idPengirim.slice(0, 100), nama, kontak]
+          [customerId, kanal, idPengirimClean, nama, kontak]
         );
         convId = ins.rows[0].id_percakapan;
         await client.query(
@@ -509,6 +582,8 @@ export function createChatbotRouter(
       );
       return alertRes.rows[0];
     });
+
+    escalatePhoneLimiter.record(normalizedWa);
 
     const adminDigits = normalizeWaNumber(waAdminPhone);
     const shouldPingCustomer = kanal === 'WEBSITE';
@@ -554,12 +629,21 @@ export function createChatbotRouter(
   // POST /api/chatbot/whatsapp/webhook (Evolution API v2 + Webhook By Events + Meta + generic)
   router.post(['/chatbot/whatsapp/webhook', '/chatbot/whatsapp/webhook/:eventName'], async (req, res) => {
     const logWa = !options.waSender;
-    if (evolutionWebhookSecret) {
+    if (!evolutionWebhookSecret) {
+      if (!options.waSender) {
+        if (logWa) console.warn('[WA webhook] 503 EVOLUTION_WEBHOOK_SECRET belum dikonfigurasi');
+        return res.status(503).json({
+          success: false,
+          message: 'EVOLUTION_WEBHOOK_SECRET belum dikonfigurasi.',
+        });
+      }
+    } else {
       const provided =
         req.header('x-webhook-secret') ||
+        String(req.query.secret || '') ||
         req.header('apikey') ||
-        String(req.query.secret || '');
-      if (provided !== evolutionWebhookSecret) {
+        '';
+      if (!provided || !timingSafeEqualSecret(provided, evolutionWebhookSecret)) {
         if (logWa) console.warn('[WA webhook] 401 secret tidak cocok');
         return res.status(401).json({ success: false, message: 'Webhook secret tidak valid.' });
       }
@@ -591,16 +675,22 @@ export function createChatbotRouter(
       return res.json({ success: true, ignored: true });
     }
 
-    const { from, replyTo, name, text } = incoming;
+    const { from, replyTo, rawJid, altJid, name, text } = incoming;
     const senderDigits = normalizeWaNumber(from);
     const orderMatch = text.match(ORDER_CODE_RE);
 
     if (logWa) {
-      console.log('[WA webhook] masuk:', { from, name, text: text.slice(0, 80) });
+      console.log('[WA webhook] masuk:', {
+        from,
+        rawJid: rawJid || undefined,
+        altJid: altJid || undefined,
+        name,
+        text: text.slice(0, 80),
+      });
     }
 
-    // Chat umum hanya merespons nomor yang dihubungi bot duluan (24 jam),
-    // kecuali pesan berisi kode pesanan RF-... agar pelanggan bisa langsung lacak kapan saja.
+    // Chat umum hanya merespons nomor yang dihubungi bot duluan (24 jam).
+    // Cek kode pesanan RF-... hanya direspons jika nomor WA pengirim terdaftar di database.
     let activeSession = isBotInitiated(senderDigits);
     if (!activeSession && !orderMatch && !isBotSessionClosed(senderDigits)) {
       if (await hasRecentWebsiteEscalation(senderDigits)) {
@@ -608,9 +698,23 @@ export function createChatbotRouter(
         activeSession = true;
       }
     }
-    if (!activeSession && !orderMatch) {
-      if (logWa) console.log('[WA webhook] diabaikan (bot_not_initiated):', from);
-      return res.json({ success: true, ignored: true, reason: 'bot_not_initiated' });
+
+    const isLidOnly = from.endsWith('@lid');
+    const adminDigits = normalizeWaNumber(waAdminPhone);
+    const isAdminSender = Boolean(adminDigits && senderDigits === adminDigits);
+    const phoneRegistered = orderMatch
+      ? !isLidOnly && (isAdminSender || (await isPhoneRegisteredInDb(senderDigits)))
+      : false;
+
+    if (!activeSession) {
+      if (!orderMatch) {
+        if (logWa) console.log('[WA webhook] diabaikan (bot_not_initiated):', from);
+        return res.json({ success: true, ignored: true, reason: 'bot_not_initiated' });
+      }
+      if (!phoneRegistered) {
+        if (logWa) console.log('[WA webhook] diabaikan (phone_not_registered):', from);
+        return res.json({ success: true, ignored: true, reason: 'phone_not_registered' });
+      }
     }
 
     // Rate limit per nomor WA pengirim agar tidak bisa spam bot
@@ -635,13 +739,21 @@ export function createChatbotRouter(
     let alasanAlert = null;
     let closingSession = false;
 
-    // 1. Cek kode pesanan (tracking langsung di WhatsApp)
+    // 1. Cek kode pesanan (hanya pemilik nomor WA pada pesanan atau admin)
     if (orderMatch) {
-      const orderId = orderMatch[1].toUpperCase();
-      const order = await lookupOrderForTracking(db, orderId);
-      reply = order
-        ? formatOrderTrackingReply(order, timezone)
-        : `Maaf, kode pesanan *#${orderId}* tidak ditemukan di sistem kami. Mohon periksa kembali kode pesanan Anda (contoh: \`RF-20261225-XXXXXX\`)${activeSession ? ' atau ketik *menu* untuk bantuan.' : '.'}`;
+      if (!phoneRegistered) {
+        reply =
+          'Maaf, fitur cek status pesanan hanya dapat digunakan oleh nomor WhatsApp yang sudah terdaftar di sistem Ratna Farm. Ketik *menu* untuk bantuan lainnya.';
+      } else {
+        const orderId = orderMatch[1].toUpperCase();
+        const order = await lookupOrderForTracking(db, orderId);
+        const isOrderOwner =
+          order &&
+          (normalizeWaNumber(order.no_kontak) === senderDigits || isAdminSender);
+        reply = isOrderOwner
+          ? formatOrderTrackingReply(order, timezone)
+          : `Maaf, kode pesanan *#${orderId}* tidak ditemukan di sistem kami. Mohon periksa kembali kode pesanan Anda (contoh: \`RF-20261225-XXXXXX\`)${activeSession ? ' atau ketik *menu* untuk bantuan.' : '.'}`;
+      }
     }
 
     // 2. Cek perintah daftar FAQ
@@ -819,7 +931,7 @@ export function createChatbotRouter(
   });
 
   router.put('/admin/faq/:id', authAdmin, async (req, res) => {
-    if (!/^\d+$/.test(req.params.id)) {
+    if (!isPgInt4(req.params.id)) {
       return res.status(404).json({ message: 'FAQ tidak ditemukan.' });
     }
     const id = Number(req.params.id);
@@ -868,7 +980,7 @@ export function createChatbotRouter(
   });
 
   router.delete('/admin/faq/:id', authAdmin, async (req, res) => {
-    if (!/^\d+$/.test(req.params.id)) {
+    if (!isPgInt4(req.params.id)) {
       return res.status(404).json({ message: 'FAQ tidak ditemukan.' });
     }
     const deleted = await db.query(
@@ -919,7 +1031,7 @@ export function createChatbotRouter(
   });
 
   router.put('/admin/alerts/:id/follow-up', authAdmin, async (req, res) => {
-    if (!/^\d+$/.test(req.params.id)) {
+    if (!isPgInt4(req.params.id)) {
       return res.status(404).json({ message: 'Alert tidak ditemukan.' });
     }
     const id = Number(req.params.id);

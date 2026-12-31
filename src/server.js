@@ -15,15 +15,22 @@ const sweepTimer = setInterval(() => {
   releaseExpiredOrders(db).catch((err) =>
     console.error('Expiry sweep failed:', err)
   );
+  app.runSecuritySweep?.().catch((err) =>
+    console.error('Security sweep failed:', err)
+  );
 }, 60_000);
 sweepTimer.unref();
 
-const runCustomerPurge = () =>
+const runDailyPurge = () => {
   purgeInactiveCustomers(db).catch((err) =>
     console.error('Inactive customer purge failed:', err)
   );
-runCustomerPurge();
-const purgeTimer = setInterval(runCustomerPurge, 24 * 60 * 60 * 1000);
+  db.query(
+    'DELETE FROM personal_access_tokens WHERE expires_at IS NOT NULL AND expires_at <= NOW()'
+  ).catch((err) => console.error('Expired token purge failed:', err));
+};
+runDailyPurge();
+const purgeTimer = setInterval(runDailyPurge, 24 * 60 * 60 * 1000);
 purgeTimer.unref();
 
 async function shutdown() {

@@ -31,7 +31,7 @@ async function hydrateOrders(db, orders) {
     ),
     db.query(
       `SELECT id_pembayaran, id_pesanan, metode, jumlah, status_bayar,
-              qris_url, kedaluwarsa_pada, waktu_bayar
+              qris_url, kedaluwarsa_pada, waktu_bayar, bukti_ref
        FROM pembayaran
        WHERE id_pesanan = ANY($1::varchar[])
        ORDER BY id_pembayaran DESC`,
@@ -79,6 +79,7 @@ async function hydrateOrders(db, orders) {
       waktu_bayar: pay?.waktu_bayar ?? null,
       kedaluwarsa_pada: pay?.kedaluwarsa_pada ?? null,
       qris_url: pay?.qris_url ?? null,
+      bukti_ref: pay?.bukti_ref ?? null,
       alamat: addrMap.get(o.id_pesanan) || null,
       items: itemsMap.get(o.id_pesanan) || [],
       riwayat: histMap.get(o.id_pesanan) || [],
@@ -116,26 +117,37 @@ export function createAdminOrdersRouter(db, authAdmin, options = {}) {
     const status = normalizeInput(req.query.status);
     const statusBayar = normalizeInput(req.query.status_bayar);
     const q = normalizeInput(req.query.q);
+    const rawLimit = Number(req.query.limit);
+    const limit =
+      Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 500) : 200;
 
-    const { rows } = await db.query(
-      'SELECT * FROM pesanan ORDER BY tanggal DESC'
-    );
-    let list = await hydrateOrders(db, rows);
-
+    const whereParts = [];
+    const params = [];
     if (status) {
-      list = list.filter((o) => o.status_pesanan === status);
+      params.push(status);
+      whereParts.push(`status_pesanan = $${params.length}`);
     }
     if (statusBayar) {
-      list = list.filter((o) => o.status_bayar === statusBayar);
-    }
-    if (q) {
-      const needle = q.toLowerCase();
-      list = list.filter(
-        (o) =>
-          o.id_pesanan.toLowerCase().includes(needle) ||
-          o.nama_penerima.toLowerCase().includes(needle)
+      params.push(statusBayar);
+      whereParts.push(
+        `COALESCE((SELECT pay.status_bayar FROM pembayaran pay WHERE pay.id_pesanan = pesanan.id_pesanan ORDER BY pay.id_pembayaran DESC LIMIT 1), 'BELUM_DIBAYAR') = $${params.length}`
       );
     }
+    if (q) {
+      params.push(`%${q}%`);
+      whereParts.push(
+        `(id_pesanan ILIKE $${params.length} OR nama_penerima ILIKE $${params.length})`
+      );
+    }
+    params.push(limit);
+    const whereSql =
+      whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+
+    const { rows } = await db.query(
+      `SELECT * FROM pesanan ${whereSql} ORDER BY tanggal DESC LIMIT $${params.length}`,
+      params
+    );
+    const list = await hydrateOrders(db, rows);
 
     return res.json({ success: true, data: list });
   });
@@ -201,6 +213,21 @@ export function createAdminOrdersRouter(db, authAdmin, options = {}) {
           };
         }
         await restoreOrderStock(client, [id]);
+        if (statusBayar === 'TERBAYAR') {
+          await client.query(
+            `UPDATE pembayaran
+             SET status_bayar = 'DIKEMBALIKAN', diperbarui_pada = NOW()
+             WHERE id_pesanan = $1 AND status_bayar = 'TERBAYAR'`,
+            [id]
+          );
+        } else {
+          await client.query(
+            `UPDATE pembayaran
+             SET status_bayar = 'GAGAL', diperbarui_pada = NOW()
+             WHERE id_pesanan = $1 AND status_bayar = 'BELUM_DIBAYAR'`,
+            [id]
+          );
+        }
       } else {
         if (statusBayar !== 'TERBAYAR') {
           return {
@@ -262,10 +289,13 @@ export function createAdminOrdersRouter(db, authAdmin, options = {}) {
   // GET /api/admin/reports?periode=harian|bulanan (hanya pesanan TERBAYAR & tidak dibatalkan)
   router.get('/admin/reports', authAdmin, async (req, res) => {
     const periode = req.query.periode === 'bulanan' ? 'bulanan' : 'harian';
+    const lookbackDays = periode === 'bulanan' ? 190 : 16;
     const { rows } = await db.query(
       `SELECT * FROM pesanan
        WHERE status_pesanan <> 'DIBATALKAN'
-       ORDER BY tanggal DESC`
+         AND tanggal >= NOW() - ($1::int * INTERVAL '1 day')
+       ORDER BY tanggal DESC`,
+      [lookbackDays]
     );
     const hydrated = await hydrateOrders(db, rows);
     const paidOrders = hydrated.filter((o) => o.status_bayar === 'TERBAYAR');

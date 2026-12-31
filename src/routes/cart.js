@@ -7,18 +7,20 @@ import {
   isProductAvailable,
   toCentiKg,
 } from '../domain/stock.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
 import {
   HttpError,
   addError,
   isBlank,
   isFiniteNumber,
-  isIntegerValue,
+  isPgInt4,
   isUuid,
   normalizeInput,
   throwIfErrors,
 } from '../validate.js';
 
 const QTY_RE = /^\d+(\.\d{1,2})?$/;
+const MAX_QTY_CENTI = 1_000_000; // 10.000 kg
 
 const CART_ITEMS_SELECT = `
   SELECT ik.id_item, ik.id_keranjang, ik.id_produk, ik.id_paket, ik.jumlah_kg,
@@ -40,8 +42,15 @@ function round2(n) {
   return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
-export function createCartRouter(db, optionalCustomer) {
+export function createCartRouter(db, optionalCustomer, options = {}) {
   const router = Router();
+  const { ipGuard = null } = options;
+  const cartLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 40,
+    onLimit: (req) =>
+      ipGuard?.recordAnomaly(req, 'Rate limit keranjang terlampaui'),
+  });
   const withOptCustomer = optionalCustomer || ((_req, _res, next) => next());
 
   function readSessionHeader(req, { generateIfMissing = false } = {}) {
@@ -164,8 +173,12 @@ export function createCartRouter(db, optionalCustomer) {
       return null;
     }
     const centi = toCentiKg(val);
-    if (centi < 100 || centi % 50 !== 0) {
-      addError(errors, 'jumlah_kg', 'Jumlah kg minimal 1 kg dengan kelipatan 0,5 kg.');
+    if (centi < 100 || centi > MAX_QTY_CENTI || centi % 50 !== 0) {
+      addError(
+        errors,
+        'jumlah_kg',
+        'Jumlah kg harus antara 1 dan 10.000 kg dengan kelipatan 0,5 kg.'
+      );
       return null;
     }
     return fromCentiKg(centi);
@@ -188,7 +201,7 @@ export function createCartRouter(db, optionalCustomer) {
   });
 
   // POST /api/cart (atomik dalam transaksi agar klik ganda tidak bentrok)
-  router.post('/cart', withOptCustomer, async (req, res) => {
+  router.post('/cart', cartLimiter, withOptCustomer, async (req, res) => {
     const body = req.body || {};
     const errors = {};
     const idProduk = normalizeInput(body.id_produk);
@@ -197,11 +210,11 @@ export function createCartRouter(db, optionalCustomer) {
 
     if (isBlank(idProduk) && isBlank(slug)) {
       addError(errors, 'id_produk', 'ID produk atau slug wajib diisi.');
-    } else if (!isBlank(idProduk) && !isIntegerValue(idProduk)) {
-      addError(errors, 'id_produk', 'ID produk wajib berupa bilangan bulat.');
+    } else if (!isBlank(idProduk) && !isPgInt4(idProduk)) {
+      addError(errors, 'id_produk', 'ID produk wajib berupa bilangan bulat valid.');
     }
-    if (!isBlank(idPaket) && !isIntegerValue(idPaket)) {
-      addError(errors, 'id_paket', 'ID paket harus bilangan bulat.');
+    if (!isBlank(idPaket) && !isPgInt4(idPaket)) {
+      addError(errors, 'id_paket', 'ID paket harus bilangan bulat valid.');
     }
     const quantity = validateQuantity(body.jumlah_kg, errors);
     throwIfErrors(errors);
@@ -233,10 +246,10 @@ export function createCartRouter(db, optionalCustomer) {
         });
       }
 
-      let paketIdFinal = null;
+      let selectedPaket = null;
       if (!isBlank(idPaket)) {
         const pkgRes = await client.query(
-          'SELECT id_paket, id_produk FROM paket_harga WHERE id_paket = $1 LIMIT 1',
+          'SELECT id_paket, id_produk, berat_kg FROM paket_harga WHERE id_paket = $1 LIMIT 1',
           [Number(idPaket)]
         );
         const pkg = pkgRes.rows[0];
@@ -246,8 +259,9 @@ export function createCartRouter(db, optionalCustomer) {
             message: 'Paket harga tidak valid untuk produk ini.',
           });
         }
-        paketIdFinal = Number(pkg.id_paket);
+        selectedPaket = pkg;
       }
+      const paketIdFinal = selectedPaket ? Number(selectedPaket.id_paket) : null;
 
       const cart = await getOrCreateCartLocked(client, sessionId, customerId);
       const items = await getCartItems(client, cart.id_keranjang);
@@ -275,8 +289,18 @@ export function createCartRouter(db, optionalCustomer) {
           (i.id_paket == null ? null : Number(i.id_paket)) === paketIdFinal
       );
 
+      const finalLineCenti = existing
+        ? toCentiKg(existing.jumlah_kg) + addCenti
+        : addCenti;
+      if (selectedPaket && finalLineCenti < toCentiKg(selectedPaket.berat_kg)) {
+        throw new HttpError(422, {
+          success: false,
+          message: `Jumlah minimal untuk paket ini adalah ${Number(selectedPaket.berat_kg)} kg.`,
+        });
+      }
+
       if (existing) {
-        const nextKg = fromCentiKg(toCentiKg(existing.jumlah_kg) + addCenti);
+        const nextKg = fromCentiKg(finalLineCenti);
         await client.query(
           `UPDATE item_keranjang
            SET jumlah_kg = $1, diperbarui_pada = NOW()
@@ -308,18 +332,18 @@ export function createCartRouter(db, optionalCustomer) {
   });
 
   // PUT /api/cart/:cartItem (bisa ubah jumlah_kg maupun id_paket secara atomik)
-  router.put('/cart/:cartItem', async (req, res) => {
+  router.put('/cart/:cartItem', cartLimiter, async (req, res) => {
     const body = req.body || {};
     const errors = {};
     const quantity = validateQuantity(body.jumlah_kg, errors);
     const hasPaket = Object.prototype.hasOwnProperty.call(body, 'id_paket');
     const rawPaket = hasPaket ? normalizeInput(body.id_paket) : undefined;
-    if (hasPaket && !isBlank(rawPaket) && !isIntegerValue(rawPaket)) {
-      addError(errors, 'id_paket', 'ID paket harus bilangan bulat.');
+    if (hasPaket && !isBlank(rawPaket) && !isPgInt4(rawPaket)) {
+      addError(errors, 'id_paket', 'ID paket harus bilangan bulat valid.');
     }
     throwIfErrors(errors);
 
-    if (!/^\d+$/.test(req.params.cartItem)) {
+    if (!isPgInt4(req.params.cartItem)) {
       return res.status(404).json({ message: 'Item keranjang tidak ditemukan.' });
     }
     const itemId = Number(req.params.cartItem);
@@ -344,12 +368,14 @@ export function createCartRouter(db, optionalCustomer) {
       }
 
       let nextPaketId = item.id_paket == null ? null : Number(item.id_paket);
+      let nextPaketBeratKg = item.paket_berat_kg != null ? Number(item.paket_berat_kg) : null;
       if (hasPaket) {
         if (isBlank(rawPaket)) {
           nextPaketId = null;
+          nextPaketBeratKg = null;
         } else {
           const pkgRes = await client.query(
-            'SELECT id_paket, id_produk FROM paket_harga WHERE id_paket = $1 LIMIT 1',
+            'SELECT id_paket, id_produk, berat_kg FROM paket_harga WHERE id_paket = $1 LIMIT 1',
             [Number(rawPaket)]
           );
           const pkg = pkgRes.rows[0];
@@ -360,6 +386,7 @@ export function createCartRouter(db, optionalCustomer) {
             });
           }
           nextPaketId = Number(pkg.id_paket);
+          nextPaketBeratKg = Number(pkg.berat_kg);
         }
       }
 
@@ -384,6 +411,16 @@ export function createCartRouter(db, optionalCustomer) {
             sisa_kg: availKg,
             diminta_kg: fromCentiKg(otherCenti + nextCenti),
           },
+        });
+      }
+
+      const effectiveLineCenti = duplicate
+        ? toCentiKg(duplicate.jumlah_kg) + nextCenti
+        : nextCenti;
+      if (nextPaketId != null && nextPaketBeratKg != null && effectiveLineCenti < toCentiKg(nextPaketBeratKg)) {
+        throw new HttpError(422, {
+          success: false,
+          message: `Jumlah minimal untuk paket ini adalah ${nextPaketBeratKg} kg.`,
         });
       }
 
@@ -420,8 +457,8 @@ export function createCartRouter(db, optionalCustomer) {
   });
 
   // DELETE /api/cart/:cartItem
-  router.delete('/cart/:cartItem', async (req, res) => {
-    if (!/^\d+$/.test(req.params.cartItem)) {
+  router.delete('/cart/:cartItem', cartLimiter, async (req, res) => {
+    if (!isPgInt4(req.params.cartItem)) {
       return res.status(404).json({ message: 'Item keranjang tidak ditemukan.' });
     }
     const itemId = Number(req.params.cartItem);

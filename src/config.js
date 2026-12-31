@@ -95,6 +95,7 @@ export function loadServerConfig() {
     paymentExpireMinutes: requirePositiveInt('PAYMENT_EXPIRE_MINUTES'),
     midtransServerKey: (process.env.MIDTRANS_SERVER_KEY || '').trim(),
     midtransApiUrl: (process.env.MIDTRANS_API_URL || '').trim().replace(/\/$/, ''),
+    staticQrisUrl: (process.env.STATIC_QRIS_URL || '').trim(),
     mapboxToken: (process.env.MAPBOX_TOKEN || '').trim(),
     waWebhookUrl: (process.env.WA_WEBHOOK_URL || '').trim(),
     waApiToken: (process.env.WA_API_TOKEN || '').trim(),

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isPgBigIntId } from '../validate.js';
 
 const ALLOWED_ADMIN_ROLES = new Set([
   'admin',
@@ -18,7 +19,7 @@ async function resolveBearerToken(db, req) {
     const idx = raw.indexOf('|');
     const idStr = raw.slice(0, idx);
     const plain = raw.slice(idx + 1);
-    if (!/^\d+$/.test(idStr) || !plain) return null;
+    if (!isPgBigIntId(idStr) || !plain) return null;
     const hashed = crypto.createHash('sha256').update(plain).digest('hex');
     const result = await db.query(
       `SELECT id, tokenable_type, tokenable_id, expires_at

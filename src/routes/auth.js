@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
-import { createRateLimiter } from '../middleware/rateLimit.js';
+import { createRateLimiter, getClientIp } from '../middleware/rateLimit.js';
 import {
   addError,
   isBlank,
@@ -9,9 +9,16 @@ import {
   throwIfErrors,
 } from '../validate.js';
 
+const LOGIN_LOCK_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILED = 5;
+const DUMMY_BCRYPT_HASH =
+  '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
+
 export function createAuthRouter(db, authAdmin, { tokenTtlHours }) {
   const router = Router();
   const loginLimiter = createRateLimiter({ windowMs: 60_000, max: 10 });
+  // shortcut: in-memory admin failed-login lockout per IP+username, upgrade to Redis if running >1 container
+  const failedLogins = new Map();
 
   // POST /api/login
   router.post('/login', loginLimiter, async (req, res) => {
@@ -28,8 +35,29 @@ export function createAuthRouter(db, authAdmin, { tokenTtlHours }) {
 
     if (typeof password !== 'string' || password.length === 0) {
       addError(errors, 'password', 'Password wajib diisi.');
+    } else if (password.length > 72) {
+      addError(errors, 'password', 'Password maksimal 72 karakter.');
     }
     throwIfErrors(errors);
+
+    const now = Date.now();
+    if (failedLogins.size > 1000) {
+      for (const [k, entry] of failedLogins.entries()) {
+        if (entry.resetAt <= now) failedLogins.delete(k);
+      }
+    }
+    const lockKey = `${getClientIp(req)}:${username.toLowerCase()}`;
+    const lockEntry = failedLogins.get(lockKey);
+    if (lockEntry && lockEntry.resetAt > now && lockEntry.count >= LOGIN_MAX_FAILED) {
+      const retryAfter = Math.max(1, Math.ceil((lockEntry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfter));
+      return res.status(429).json({
+        success: false,
+        message:
+          'Terlalu banyak percobaan login gagal. Tunggu 15 menit sebelum mencoba lagi.',
+        retry_after_seconds: retryAfter,
+      });
+    }
 
     const { rows } = await db.query(
       'SELECT * FROM admin WHERE username = $1 LIMIT 1',
@@ -37,20 +65,26 @@ export function createAuthRouter(db, authAdmin, { tokenTtlHours }) {
     );
     const admin = rows[0];
 
-    // Kompatibel dengan hash bcrypt Laravel ($2y$...)
-    const valid =
-      admin &&
-      (await bcrypt.compare(
-        password,
-        String(admin.password_hash).replace(/^\$2y\$/, '$2a$')
-      ));
+    // Samakan waktu komputasi bcrypt saat username tidak ditemukan agar tahan timing attack
+    const hashToCheck = admin
+      ? String(admin.password_hash).replace(/^\$2y\$/, '$2a$')
+      : DUMMY_BCRYPT_HASH;
+    const matched = await bcrypt.compare(password, hashToCheck);
+    const valid = Boolean(admin && matched);
 
     if (!valid) {
+      const nextEntry =
+        !lockEntry || lockEntry.resetAt <= now
+          ? { count: 1, resetAt: now + LOGIN_LOCK_WINDOW_MS }
+          : { count: lockEntry.count + 1, resetAt: lockEntry.resetAt };
+      failedLogins.set(lockKey, nextEntry);
       return res.status(401).json({
         success: false,
         message: 'Username atau password salah.',
       });
     }
+
+    failedLogins.delete(lockKey);
 
     const plain = crypto.randomBytes(20).toString('hex');
     const hashed = crypto.createHash('sha256').update(plain).digest('hex');

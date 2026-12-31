@@ -8,17 +8,25 @@ import {
 } from '../domain/stock.js';
 import {
   addError,
+  detectImageType,
   isBlank,
   isFiniteNumber,
   isIntegerValue,
+  isPgInt4,
   normalizeInput,
   throwIfErrors,
 } from '../validate.js';
 
 const VARIANTS = new Set(['SEGAR', 'MARINASI']);
 const STATUSES = new Set(['AKTIF', 'HABIS']);
+const ADMIN_STATUSES = new Set(['AKTIF', 'HABIS', 'DIARSIPKAN']);
 const PACKAGE_TYPES = new Set(['ECERAN', 'GROSIR']);
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
+const MAX_PRICE_RP = 1_000_000_000;
+const MAX_STOCK_KG = 100_000;
+const MAX_PACKAGE_KG = 10_000;
+const MAX_PO_DAYS = 365;
+const MAX_PACKAGES_PER_PRODUCT = 50;
 const SAFE_FILENAME_RE = /^[a-z0-9-]+\.(jpg|png|webp)$/;
 const MIME_BY_EXT = {
   jpg: 'image/jpeg',
@@ -26,37 +34,24 @@ const MIME_BY_EXT = {
   webp: 'image/webp',
 };
 
-function detectImageType(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return { ext: 'jpg', mime: 'image/jpeg' };
-  }
-  if (
-    buf[0] === 0x89 &&
-    buf[1] === 0x50 &&
-    buf[2] === 0x4e &&
-    buf[3] === 0x47 &&
-    buf[4] === 0x0d &&
-    buf[5] === 0x0a &&
-    buf[6] === 0x1a &&
-    buf[7] === 0x0a
-  ) {
-    return { ext: 'png', mime: 'image/png' };
-  }
-  if (
-    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buf.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return { ext: 'webp', mime: 'image/webp' };
-  }
-  return null;
-}
-
 function slugify(text) {
   return String(text || '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '');
+}
+
+function isSafeFotoUrl(raw) {
+  if (!raw) return true;
+  if (raw.startsWith('/api/uploads/produk/')) {
+    return SAFE_FILENAME_RE.test(raw.slice('/api/uploads/produk/'.length));
+  }
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
 }
 
 async function fetchPackagesMap(db, productIds) {
@@ -89,6 +84,14 @@ function validatePackages(raw, errors) {
     addError(errors, 'paket_harga', 'Paket harga harus berupa array.');
     return undefined;
   }
+  if (raw.length > MAX_PACKAGES_PER_PRODUCT) {
+    addError(
+      errors,
+      'paket_harga',
+      `Maksimal ${MAX_PACKAGES_PER_PRODUCT} paket harga per produk.`
+    );
+    return undefined;
+  }
   const seen = new Set();
   const clean = [];
   for (let i = 0; i < raw.length; i += 1) {
@@ -100,12 +103,20 @@ function validatePackages(raw, errors) {
       addError(errors, 'paket_harga', `Jenis paket #${i + 1} harus ECERAN atau GROSIR.`);
       continue;
     }
-    if (!isFiniteNumber(beratKg) || Number(beratKg) < 1) {
-      addError(errors, 'paket_harga', `Berat paket #${i + 1} minimal 1 kg.`);
+    if (!isFiniteNumber(beratKg) || Number(beratKg) < 1 || Number(beratKg) > MAX_PACKAGE_KG) {
+      addError(
+        errors,
+        'paket_harga',
+        `Berat paket #${i + 1} harus antara 1 dan ${MAX_PACKAGE_KG.toLocaleString('id-ID')} kg.`
+      );
       continue;
     }
-    if (!isFiniteNumber(hargaPaket) || Number(hargaPaket) <= 0) {
-      addError(errors, 'paket_harga', `Harga paket #${i + 1} harus lebih dari 0.`);
+    if (!isFiniteNumber(hargaPaket) || Number(hargaPaket) <= 0 || Number(hargaPaket) > MAX_PRICE_RP) {
+      addError(
+        errors,
+        'paket_harga',
+        `Harga paket #${i + 1} harus lebih dari 0 dan maksimal Rp ${MAX_PRICE_RP.toLocaleString('id-ID')}.`
+      );
       continue;
     }
     const key = Number(beratKg).toFixed(2);
@@ -248,7 +259,13 @@ export function createProductsRouter(db, authAdmin, options = {}) {
   // GET /api/products/:id (ID numerik atau slug)
   router.get('/products/:id', async (req, res) => {
     const key = req.params.id;
-    const byId = /^\d+$/.test(key);
+    const byId = isPgInt4(key);
+    if (!byId && /^\d+$/.test(key)) {
+      return res.status(404).json({
+        success: false,
+        message: 'Produk tidak ditemukan.',
+      });
+    }
     const { rows } = await db.query(
       `${PUBLIC_PRODUCT_SELECT}
        WHERE ${byId ? 'p.id_produk' : 'p.slug'} = $1 AND p.status = 'AKTIF'
@@ -328,16 +345,31 @@ export function createProductsRouter(db, authAdmin, options = {}) {
     if (!VARIANTS.has(varian)) {
       addError(errors, 'varian', 'Varian harus SEGAR atau MARINASI.');
     }
-    if (!isFiniteNumber(hargaPerKg) || Number(hargaPerKg) < 0) {
-      addError(errors, 'harga_per_kg', 'Harga per kg harus angka >= 0.');
+    if (!isFiniteNumber(hargaPerKg) || Number(hargaPerKg) < 0 || Number(hargaPerKg) > MAX_PRICE_RP) {
+      addError(
+        errors,
+        'harga_per_kg',
+        `Harga per kg harus antara 0 dan Rp ${MAX_PRICE_RP.toLocaleString('id-ID')}.`
+      );
     }
     if (varian === 'SEGAR' && isBlank(stokKg)) {
       addError(errors, 'stok_kg', 'Stok kg wajib diisi untuk produk SEGAR.');
-    } else if (!isBlank(stokKg) && (!isFiniteNumber(stokKg) || Number(stokKg) < 0)) {
-      addError(errors, 'stok_kg', 'Stok kg harus angka >= 0.');
+    } else if (
+      !isBlank(stokKg) &&
+      (!isFiniteNumber(stokKg) || Number(stokKg) < 0 || Number(stokKg) > MAX_STOCK_KG)
+    ) {
+      addError(
+        errors,
+        'stok_kg',
+        `Stok kg harus antara 0 dan ${MAX_STOCK_KG.toLocaleString('id-ID')} kg.`
+      );
     }
-    if (typeof fotoUrl !== 'string' || fotoUrl.length > 255) {
-      addError(errors, 'foto_url', 'Foto URL maksimal 255 karakter.');
+    if (typeof fotoUrl !== 'string' || fotoUrl.length > 255 || !isSafeFotoUrl(fotoUrl)) {
+      addError(
+        errors,
+        'foto_url',
+        'Foto URL harus kosong, path /api/uploads/produk/..., atau URL http(s) valid (maks 255 karakter).'
+      );
     }
     if (typeof deskripsi !== 'string') {
       addError(errors, 'deskripsi', 'Deskripsi harus berupa teks.');
@@ -345,8 +377,12 @@ export function createProductsRouter(db, authAdmin, options = {}) {
     if (!STATUSES.has(status)) {
       addError(errors, 'status', 'Status harus AKTIF atau HABIS.');
     }
-    if (!isIntegerValue(lamaPoHari) || Number(lamaPoHari) < 0) {
-      addError(errors, 'lama_po_hari', 'Lama PO hari harus bilangan bulat >= 0.');
+    if (!isIntegerValue(lamaPoHari) || Number(lamaPoHari) < 0 || Number(lamaPoHari) > MAX_PO_DAYS) {
+      addError(
+        errors,
+        'lama_po_hari',
+        `Lama PO hari harus bilangan bulat 0–${MAX_PO_DAYS}.`
+      );
     }
     if (varian === 'MARINASI' && isBlank(idProdukSumber)) {
       addError(
@@ -354,8 +390,8 @@ export function createProductsRouter(db, authAdmin, options = {}) {
         'id_produk_sumber',
         'Produk sumber wajib diisi untuk produk MARINASI.'
       );
-    } else if (!isBlank(idProdukSumber) && !isIntegerValue(idProdukSumber)) {
-      addError(errors, 'id_produk_sumber', 'ID produk sumber harus bilangan bulat.');
+    } else if (!isBlank(idProdukSumber) && !isPgInt4(idProdukSumber)) {
+      addError(errors, 'id_produk_sumber', 'ID produk sumber harus bilangan bulat valid.');
     }
     const packages = validatePackages(body.paket_harga, errors);
     throwIfErrors(errors);
@@ -382,33 +418,44 @@ export function createProductsRouter(db, authAdmin, options = {}) {
       }
     }
 
-    const saved = await db.withTransaction(async (client) => {
-      const inserted = await client.query(
-        `INSERT INTO produk
-           (slug, nama, kategori, varian, harga_per_kg, stok_kg, foto_url,
-            deskripsi, status, label, lama_po_hari, id_produk_sumber)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-         RETURNING *`,
-        [
-          slug,
-          nama,
-          kategori,
-          varian,
-          Number(hargaPerKg),
-          finalStokKg,
-          fotoUrl,
-          deskripsi,
-          status,
-          label ?? null,
-          Number(lamaPoHari),
-          finalSumberId,
-        ]
-      );
-      const row = inserted.rows[0];
-      await syncPackages(client, row.id_produk, packages);
-      const pkgMap = await fetchPackagesMap(client, [Number(row.id_produk)]);
-      return { ...row, paket_harga: pkgMap.get(Number(row.id_produk)) || [] };
-    });
+    let saved;
+    try {
+      saved = await db.withTransaction(async (client) => {
+        const inserted = await client.query(
+          `INSERT INTO produk
+             (slug, nama, kategori, varian, harga_per_kg, stok_kg, foto_url,
+              deskripsi, status, label, lama_po_hari, id_produk_sumber)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           RETURNING *`,
+          [
+            slug,
+            nama,
+            kategori,
+            varian,
+            Number(hargaPerKg),
+            finalStokKg,
+            fotoUrl,
+            deskripsi,
+            status,
+            label ?? null,
+            Number(lamaPoHari),
+            finalSumberId,
+          ]
+        );
+        const row = inserted.rows[0];
+        await syncPackages(client, row.id_produk, packages);
+        const pkgMap = await fetchPackagesMap(client, [Number(row.id_produk)]);
+        return { ...row, paket_harga: pkgMap.get(Number(row.id_produk)) || [] };
+      });
+    } catch (err) {
+      if (err?.code === '23505') {
+        return res.status(422).json({
+          success: false,
+          message: 'Slug produk sudah digunakan produk lain. Gunakan nama atau slug berbeda.',
+        });
+      }
+      throw err;
+    }
 
     return res.status(201).json({
       success: true,
@@ -420,7 +467,7 @@ export function createProductsRouter(db, authAdmin, options = {}) {
   // PUT /api/admin/products/:product
   router.put('/admin/products/:product', authAdmin, async (req, res) => {
     const id = req.params.product;
-    if (!/^\d+$/.test(id)) {
+    if (!isPgInt4(id)) {
       return res.status(404).json({ message: 'Produk tidak ditemukan.' });
     }
 
@@ -472,22 +519,34 @@ export function createProductsRouter(db, authAdmin, options = {}) {
     }
     if (has('harga_per_kg')) {
       const v = normalizeInput(body.harga_per_kg);
-      if (!isFiniteNumber(v) || Number(v) < 0) {
-        addError(errors, 'harga_per_kg', 'Harga per kg harus angka >= 0.');
+      if (!isFiniteNumber(v) || Number(v) < 0 || Number(v) > MAX_PRICE_RP) {
+        addError(
+          errors,
+          'harga_per_kg',
+          `Harga per kg harus antara 0 dan Rp ${MAX_PRICE_RP.toLocaleString('id-ID')}.`
+        );
       } else validated.harga_per_kg = Number(v);
     }
     if (has('stok_kg')) {
       const v = normalizeInput(body.stok_kg);
       if (v === null) {
         validated.stok_kg = null;
-      } else if (!isFiniteNumber(v) || Number(v) < 0) {
-        addError(errors, 'stok_kg', 'Stok kg harus angka >= 0.');
+      } else if (!isFiniteNumber(v) || Number(v) < 0 || Number(v) > MAX_STOCK_KG) {
+        addError(
+          errors,
+          'stok_kg',
+          `Stok kg harus antara 0 dan ${MAX_STOCK_KG.toLocaleString('id-ID')} kg.`
+        );
       } else validated.stok_kg = Number(v);
     }
     if (has('foto_url')) {
       const v = normalizeInput(body.foto_url) ?? '';
-      if (typeof v !== 'string' || v.length > 255) {
-        addError(errors, 'foto_url', 'Foto URL maksimal 255 karakter.');
+      if (typeof v !== 'string' || v.length > 255 || !isSafeFotoUrl(v)) {
+        addError(
+          errors,
+          'foto_url',
+          'Foto URL harus kosong, path /api/uploads/produk/..., atau URL http(s) valid (maks 255 karakter).'
+        );
       } else validated.foto_url = v;
     }
     if (has('deskripsi')) {
@@ -498,22 +557,22 @@ export function createProductsRouter(db, authAdmin, options = {}) {
     }
     if (has('status')) {
       const v = normalizeInput(body.status);
-      if (!STATUSES.has(v)) {
-        addError(errors, 'status', 'Status harus AKTIF atau HABIS.');
+      if (!ADMIN_STATUSES.has(v)) {
+        addError(errors, 'status', 'Status harus AKTIF, HABIS, atau DIARSIPKAN.');
       } else validated.status = v;
     }
     if (has('lama_po_hari')) {
       const v = normalizeInput(body.lama_po_hari);
-      if (!isIntegerValue(v) || Number(v) < 0) {
-        addError(errors, 'lama_po_hari', 'Lama PO hari harus bilangan bulat >= 0.');
+      if (!isIntegerValue(v) || Number(v) < 0 || Number(v) > MAX_PO_DAYS) {
+        addError(errors, 'lama_po_hari', `Lama PO hari harus bilangan bulat 0–${MAX_PO_DAYS}.`);
       } else validated.lama_po_hari = Number(v);
     }
     if (has('id_produk_sumber')) {
       const v = normalizeInput(body.id_produk_sumber);
       if (v === null) {
         validated.id_produk_sumber = null;
-      } else if (!isIntegerValue(v)) {
-        addError(errors, 'id_produk_sumber', 'ID produk sumber harus bilangan bulat.');
+      } else if (!isPgInt4(v)) {
+        addError(errors, 'id_produk_sumber', 'ID produk sumber harus bilangan bulat valid.');
       } else {
         const srcCheck = await db.query(
           'SELECT id_produk FROM produk WHERE id_produk = $1 LIMIT 1',
@@ -532,6 +591,23 @@ export function createProductsRouter(db, authAdmin, options = {}) {
     throwIfErrors(errors);
 
     const varian = validated.varian ?? product.varian;
+    const nextStatus = validated.status ?? product.status;
+
+    if (nextStatus === 'DIARSIPKAN' && product.varian === 'SEGAR') {
+      const activeDerived = await db.query(
+        `SELECT 1 FROM produk
+         WHERE id_produk_sumber = $1 AND status <> 'DIARSIPKAN'
+         LIMIT 1`,
+        [product.id_produk]
+      );
+      if (activeDerived.rows.length > 0) {
+        return res.status(422).json({
+          success: false,
+          message:
+            'Produk ini masih menjadi sumber stok produk marinasi aktif. Arsipkan atau ubah produk marinasinya terlebih dahulu.',
+        });
+      }
+    }
 
     if (varian === 'MARINASI') {
       if (product.varian === 'SEGAR') {
@@ -566,7 +642,7 @@ export function createProductsRouter(db, authAdmin, options = {}) {
       }
 
       const srcRes = await db.query(
-        'SELECT id_produk, varian FROM produk WHERE id_produk = $1 LIMIT 1',
+        'SELECT id_produk, varian, status FROM produk WHERE id_produk = $1 LIMIT 1',
         [Number(sumberId)]
       );
       const sumber = srcRes.rows[0];
@@ -577,6 +653,12 @@ export function createProductsRouter(db, authAdmin, options = {}) {
         return res.status(422).json({
           success: false,
           message: 'Produk sumber harus memiliki varian SEGAR.',
+        });
+      }
+      if (nextStatus !== 'DIARSIPKAN' && sumber.status === 'DIARSIPKAN') {
+        return res.status(422).json({
+          success: false,
+          message: 'Produk sumber masih diarsipkan. Pulihkan produk sumber terlebih dahulu.',
         });
       }
 
@@ -592,26 +674,42 @@ export function createProductsRouter(db, authAdmin, options = {}) {
       validated.id_produk_sumber = null;
     }
 
-    const updated = await db.withTransaction(async (client) => {
-      const keys = Object.keys(validated);
-      let row = product;
-      if (keys.length > 0) {
-        const sets = keys.map((k, i) => `${k} = $${i + 1}`);
-        sets.push('diperbarui_pada = NOW()');
-        const values = keys.map((k) => validated[k]);
-        values.push(product.id_produk);
-        const resUpd = await client.query(
-          `UPDATE produk SET ${sets.join(', ')}
-           WHERE id_produk = $${values.length}
-           RETURNING *`,
-          values
-        );
-        row = resUpd.rows[0];
+    let updated;
+    try {
+      updated = await db.withTransaction(async (client) => {
+        const keys = Object.keys(validated);
+        let row = product;
+        if (keys.length > 0) {
+          const sets = keys.map((k, i) => `${k} = $${i + 1}`);
+          sets.push('diperbarui_pada = NOW()');
+          const values = keys.map((k) => validated[k]);
+          values.push(product.id_produk);
+          const resUpd = await client.query(
+            `UPDATE produk SET ${sets.join(', ')}
+             WHERE id_produk = $${values.length}
+             RETURNING *`,
+            values
+          );
+          row = resUpd.rows[0];
+        }
+        if (validated.status === 'DIARSIPKAN') {
+          await client.query('DELETE FROM item_keranjang WHERE id_produk = $1', [
+            product.id_produk,
+          ]);
+        }
+        await syncPackages(client, product.id_produk, packages);
+        const pkgMap = await fetchPackagesMap(client, [Number(product.id_produk)]);
+        return { ...row, paket_harga: pkgMap.get(Number(product.id_produk)) || [] };
+      });
+    } catch (err) {
+      if (err?.code === '23505') {
+        return res.status(422).json({
+          success: false,
+          message: 'Slug produk sudah digunakan produk lain. Gunakan nama atau slug berbeda.',
+        });
       }
-      await syncPackages(client, product.id_produk, packages);
-      const pkgMap = await fetchPackagesMap(client, [Number(product.id_produk)]);
-      return { ...row, paket_harga: pkgMap.get(Number(product.id_produk)) || [] };
-    });
+      throw err;
+    }
 
     return res.json({
       success: true,
@@ -620,63 +718,87 @@ export function createProductsRouter(db, authAdmin, options = {}) {
     });
   });
 
-  // DELETE /api/admin/products/:product
+  // DELETE /api/admin/products/:product (atomik dalam transaksi)
   router.delete('/admin/products/:product', authAdmin, async (req, res) => {
     const id = req.params.product;
-    if (!/^\d+$/.test(id)) {
+    if (!isPgInt4(id)) {
       return res.status(404).json({ message: 'Produk tidak ditemukan.' });
     }
     const productId = Number(id);
 
-    const existing = await db.query(
-      'SELECT * FROM produk WHERE id_produk = $1 LIMIT 1',
-      [productId]
-    );
-    if (!existing.rows[0]) {
-      return res.status(404).json({ message: 'Produk tidak ditemukan.' });
-    }
-
-    // Tolak hapus produk segar yang masih jadi sumber stok varian marinasi (Activity Tab 6)
-    const derived = await db.query(
-      'SELECT 1 FROM produk WHERE id_produk_sumber = $1 LIMIT 1',
-      [productId]
-    );
-    if (derived.rows.length > 0) {
-      return res.status(422).json({
-        success: false,
-        message: 'Produk ini masih menjadi sumber stok produk marinasi lain.',
-      });
-    }
-
-    const usedInOrder = await db.query(
-      'SELECT 1 FROM detail_pesanan WHERE id_produk = $1 LIMIT 1',
-      [productId]
-    );
-    if (usedInOrder.rows.length > 0) {
-      const updated = await db.query(
-        `UPDATE produk
-         SET status = 'HABIS', diperbarui_pada = NOW()
-         WHERE id_produk = $1
-         RETURNING *`,
+    const outcome = await db.withTransaction(async (client) => {
+      const existing = await client.query(
+        'SELECT * FROM produk WHERE id_produk = $1 FOR UPDATE',
         [productId]
       );
-      return res.json({
-        success: true,
-        deleted: false,
-        message: 'Produk memiliki riwayat pesanan sehingga dinonaktifkan (HABIS).',
-        data: updated.rows[0],
-      });
-    }
+      if (!existing.rows[0]) {
+        return { code: 404, payload: { message: 'Produk tidak ditemukan.' } };
+      }
 
-    await db.query('DELETE FROM item_keranjang WHERE id_produk = $1', [productId]);
-    await db.query('DELETE FROM produk WHERE id_produk = $1', [productId]);
+      // Tolak hapus produk segar yang masih jadi sumber stok varian marinasi aktif (Activity Tab 6)
+      const activeDerived = await client.query(
+        `SELECT 1 FROM produk
+         WHERE id_produk_sumber = $1 AND status <> 'DIARSIPKAN'
+         LIMIT 1`,
+        [productId]
+      );
+      if (activeDerived.rows.length > 0) {
+        return {
+          code: 422,
+          payload: {
+            success: false,
+            message: 'Produk ini masih menjadi sumber stok produk marinasi lain.',
+          },
+        };
+      }
 
-    return res.json({
-      success: true,
-      deleted: true,
-      message: 'Produk berhasil dihapus dari katalog.',
-      data: { id_produk: productId },
+      const usedInOrder = await client.query(
+        'SELECT 1 FROM detail_pesanan WHERE id_produk = $1 LIMIT 1',
+        [productId]
+      );
+      const archivedDerived = await client.query(
+        'SELECT 1 FROM produk WHERE id_produk_sumber = $1 LIMIT 1',
+        [productId]
+      );
+      if (usedInOrder.rows.length > 0 || archivedDerived.rows.length > 0) {
+        await client.query('DELETE FROM item_keranjang WHERE id_produk = $1', [productId]);
+        const updated = await client.query(
+          `UPDATE produk
+           SET status = 'DIARSIPKAN', diperbarui_pada = NOW()
+           WHERE id_produk = $1
+           RETURNING *`,
+          [productId]
+        );
+        return {
+          code: 200,
+          payload: {
+            success: true,
+            deleted: false,
+            archived: true,
+            message:
+              usedInOrder.rows.length > 0
+                ? 'Produk memiliki riwayat pesanan sehingga dipindahkan ke Arsip.'
+                : 'Produk masih terhubung dengan arsip produk marinasi sehingga dipindahkan ke Arsip.',
+            data: updated.rows[0],
+          },
+        };
+      }
+
+      await client.query('DELETE FROM item_keranjang WHERE id_produk = $1', [productId]);
+      await client.query('DELETE FROM produk WHERE id_produk = $1', [productId]);
+
+      return {
+        code: 200,
+        payload: {
+          success: true,
+          deleted: true,
+          message: 'Produk berhasil dihapus dari katalog.',
+          data: { id_produk: productId },
+        },
+      };
     });
+
+    return res.status(outcome.code).json(outcome.payload);
   });
 
   return router;
